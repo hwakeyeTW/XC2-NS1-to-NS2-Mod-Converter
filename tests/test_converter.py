@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-import io, json, os, struct, tempfile, unittest, zipfile, zlib
+import errno, io, json, os, struct, tempfile, unittest, zipfile, zlib
 from pathlib import Path
 from contextlib import redirect_stdout, redirect_stderr
 from unittest import mock
@@ -188,6 +188,36 @@ class TestPublication(unittest.TestCase):
         with mock.patch.object(Path,'write_text',fail): r=self.check_failure('REPORT_PUBLICATION_FAILED','PUBLISHED')
         self.check_zip(); self.assertFalse(self.report.exists()); self.assertIn('recovery',r); self.assertEqual(r['output'],str(self.output)); self.assertEqual(r['result']['report_state'],'NOT_PUBLISHED'); self.assertEqual(r['result']['pairs'][0]['status'],'CONVERTED_STATIC')
         self.assertEqual(set(p.name for p in self.root.iterdir()),{'source.zip','output.zip','main','model'})
+
+    def test_unicode_recovery_json_stderr_encodings(self):
+        # The successful invocation provides the complete expected result and ZIP.
+        rc,expected=self.cli(); self.assertEqual(rc,0)
+        original={p:p.read_bytes() for p in (self.source,self.stock_path,self.main,self.output,self.report)}
+        expected['report_state']='NOT_PUBLISHED'
+        link=os.link
+        for encoding,errors in (('cp950','backslashreplace'),('ascii','strict'),('utf-8','strict')):
+            with self.subTest(encoding=encoding,errors=errors):
+                output=self.root/f'output-{encoding}-\u6e2c\u8a66\U0001f680.zip'
+                report=self.root/f'report-{encoding}-\u5831\u544a\U0001f680.json'
+                failure=OSError(errno.EOPNOTSUPP,'synthetic report link failure',str(report))
+                def fail_report(src,dst):
+                    if Path(dst)==report: raise failure
+                    return link(src,dst)
+                args=['convert',str(self.source),'--stock-romfs',str(self.root),'--main',str(self.main),'--output',str(output),'--report',str(report)]
+                out=io.StringIO(); raw=io.BytesIO()
+                with io.TextIOWrapper(raw,encoding=encoding,errors=errors) as err:
+                    with mock.patch.object(x.os,'link',fail_report),redirect_stdout(out),redirect_stderr(err): rc=x.main(args)
+                    err.flush(); wire=raw.getvalue()
+                self.assertEqual(rc,2); self.assertEqual(out.getvalue(),'')
+                self.assertFalse(report.exists()); self.assertEqual(output.read_bytes(),original[self.output])
+                with zipfile.ZipFile(output) as z:
+                    self.assertIsNone(z.testzip()); self.assertEqual(set(z.namelist()),{MODEL,STREAM,'mod.json'})
+                r=json.loads(wire.decode(encoding))
+                self.assertEqual(r,{'status':'FAILED','reason':'REPORT_PUBLICATION_FAILED: '+str(failure),
+                    'reason_code':'REPORT_PUBLICATION_FAILED','publication_state':'PUBLISHED','report_state':'NOT_PUBLISHED',
+                    'output':str(output),'report_path':str(report),'result':expected,
+                    'recovery':'ZIP already published; retain it and do not overwrite it. Recover the report from result or use a new destination.'})
+                for p,content in original.items(): self.assertEqual(p.read_bytes(),content)
 
     def test_output_race(self):
         link=os.link

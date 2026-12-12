@@ -397,5 +397,6 @@ def main(argv=None):
             result['output']=args.output
             result['recovery']='ZIP already published; retain it and do not overwrite it. Recover the report from result or use a new destination.'
         if args.report: result['report_path']=args.report
-        print(json.dumps(result,ensure_ascii=False),file=sys.stderr);return 2
+        # ASCII JSON escapes survive legacy stderr encodings without losing Unicode.
+        print(json.dumps(result,ensure_ascii=True),file=sys.stderr);return 2
 if __name__=='__main__': raise SystemExit(main())
