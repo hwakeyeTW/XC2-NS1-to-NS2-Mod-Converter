@@ -9,9 +9,12 @@ from pathlib import Path, PurePosixPath
 from xc2mod_core import Failure, LIMIT, STREAM0_LIMIT, require
 from xc2mod_core.formats import align, inflate, mx_offset, parse_drsm, put, shader_names, SYMBOLS, u32, xbc1
 from xc2mod_core.model import patch_pair
+from xc2mod_core import catalog, profiles
+from xc2mod_core.catalog import arh_matches, stock_file, xor4
+from xc2mod_core.profiles import version_check
 
 VERSION = '0.1.0-alpha.1'
-BUILD_ID = bytes.fromhex('8BEF68ED1EEBC24BF7278040E63B83F6E417E2E2')
+BUILD_ID = profiles.TARGET.build_id
 TOTAL = 512 * 1024**2
 MAX_FILES = 2048
 
@@ -24,7 +27,7 @@ def read_limited(path, limit=LIMIT):
     require(len(b)<=limit, f'file exceeds limit: {Path(path).name}')
     return b
 
-TITLE_ID = '0100e95004038000'
+TITLE_ID = profiles.TARGET.title_id.lower()
 TITLE_PREFIXES = ((), (TITLE_ID,), ('contents', TITLE_ID),
                   ('atmosphere', 'contents', TITLE_ID))
 CONTROL_NAMES = {'romfs', 'atmosphere', 'contents', 'exefs', 'cheats',
@@ -259,85 +262,9 @@ def intake(path):
     return resolve_package(rows,p.stem)
 
 
-def version_check(main):
-    with Path(main).open('rb') as f: h=f.read(0x60)
-    require(len(h)>=0x60 and h[:4]==b'NSO0' and h[0x40:0x40+len(BUILD_ID)]==BUILD_ID,'target NSO Build ID is not XC2 3.0.1')
-
-def xor4(data, key):
-    mask=struct.pack('<I',key & 0xffffffff)
-    out=bytearray(data)
-    for i,k in enumerate(mask):
-        if k: out[i::4]=bytes(v^k for v in out[i::4])
-    return out
-
-def arh_matches(data, logical):
-    """Decode full paths (not truncated XBC1 names). Format based on upstream arh_index.py."""
-    require(len(data)>=40 and data[:4]==b'arh1','invalid bf2.arh')
-    so,ss,to,ts,eo,ec,key=struct.unpack_from('<7I',data,12)
-    require(so>=40 and ss>=4 and to>=40 and 8<=ts<=32*1024**2 and ts%8==0 and eo>=40 and ec<=1_000_000 and so+ss<=len(data) and to+ts<=len(data) and eo+24*ec<=len(data),'invalid arh1 tables')
-    strings=xor4(data[so:so+ss],key^0x0c0cacac^0xffffffff)
-    trie=xor4(data[to:to+ts],key^0x0c0cacac)
-    count=ts//8
-    def node(i): return struct.unpack_from('<ii',trie,i*8)
-    wanted=logical.lower(); matches=[]
-    for i in range(1,count):
-        a,b=node(i)
-        if b>=0: continue
-        parent=-b-1
-        if not 0<=parent<count: continue
-        pa,_=node(parent)
-        if pa>=0: continue
-        edge=(-pa-1)^i
-        if not 0<=edge<256: continue
-        if a>0:
-            nul=strings.find(b'\0',a+1,min(len(strings),a+1026))
-            if nul<0 or nul+5>len(strings): continue
-            tail=bytes(strings[a+1:nul]); idx=u32(strings,nul+1)
-        elif edge==0 and a<0: tail=b''; idx=-a-1
-        else: continue
-        if idx>=ec: continue
-        cur=i; prefix=bytearray(); seen=set(); valid=True
-        while cur:
-            if cur in seen or len(seen)>=1024: valid=False; break
-            seen.add(cur); _,cb=node(cur); par=-cb-1
-            if cb>=0 or not 0<=par<count: valid=False; break
-            pval,_=node(par); ch=(-pval-1)^cur
-            if pval>=0 or not 0<=ch<256: valid=False; break
-            if ch: prefix.append(ch)
-            cur=par
-        if not valid: continue
-        try: path=(bytes(reversed(prefix))+tail).decode('utf8').replace('\\','/').lstrip('/').lower()
-        except UnicodeError: continue
-        if path==wanted: matches.append((idx,*struct.unpack_from('<QIIII',data,eo+24*idx)))
-    return matches
-
-def stock_file(root, logical):
-    # Exact logical path only, loose file takes precedence over archive.
-    root=Path(root).resolve(); p=root.joinpath(*logical.split('/'))
-    require(p.resolve().is_relative_to(root),'stock path escapes RomFS')
-    if p.is_file(): return read_limited(p)
-    arh,ard=root/'bf2.arh',root/'bf2.ard'
-    if not arh.is_file() or not ard.is_file(): raise Failure(logical, 'MISSING_REFERENCE')
-    require(arh.resolve().is_relative_to(root) and ard.resolve().is_relative_to(root),'archive path escapes RomFS')
-    matches=arh_matches(read_limited(arh),logical)
-    require(matches, logical, 'MISSING_REFERENCE')
-    require(len(matches)==1, 'ambiguous exact archive path: '+logical, 'AMBIGUOUS_REFERENCE')
-    _,off,comp,unc,flags,_=matches[0]
-    require(flags in (0,2),'unsupported archive record','UNSUPPORTED_FORMAT')
-    require(0<comp<=LIMIT,'invalid archive record size')
-    count=comp+(48 if flags==2 else 0)
-    require(count<=LIMIT and off+count<=ard.stat().st_size,'archive record outside bf2.ard')
-    with ard.open('rb') as f:
-        f.seek(off); data=f.read(count)
-    require(len(data)==count,'short archive record')
-    if flags==0:
-        require(unc in (0,comp),'raw record size disagreement'); return data
-    require(u32(data,12)==comp and unc>0,'archive XBC1 size disagreement')
-    return xbc1(data,unc)
-
 def inspect_mod(files):
     package=as_package(files); files=package.models; root=package.mod_root
-    report={'tool':VERSION,'target':'3.0.1','target_build_id':BUILD_ID.hex().upper(),
+    report={'tool':VERSION,'target':profiles.TARGET.version,'target_build_id':BUILD_ID.hex().upper(),
             'mod_root':root,'files':[],'pairs':[],'attachments':[],
             'unsupported':[dict(row) for row in package.unsupported]}
     by_logical={v:k for k,v in package.paths.items()}
@@ -370,7 +297,7 @@ def inspect_mod(files):
     return report
 
 
-def publish_file(path, build, kind):
+def publish_file(path, build, kind, *, verify_reference=None):
     # Each artifact is prepared in its destination directory, then linked once.
     # A published flag belongs to this invocation, never to a pre-existing file.
     p=Path(path); published=False
@@ -382,17 +309,19 @@ def publish_file(path, build, kind):
         with tempfile.TemporaryDirectory(dir=p.parent) as td:
             tmp=Path(td)/'artifact'
             build(tmp)
+            # Revalidate the source after ZIP readback, immediately before linking.
+            if verify_reference is not None: verify_reference()
             try: os.link(tmp,p)
             except FileExistsError as e: raise Failure(kind+' destination already exists',conflict) from e
             published=True
     except Failure as e:
-        if e.code in (conflict,failed) and not published: raise
+        if e.code in (conflict,failed,'REFERENCE_CHANGED') and not published: raise
         raise Failure(str(e),failed,published=published) from e
     except (OSError,ValueError,RuntimeError,struct.error,zlib.error,zipfile.BadZipFile,zipfile.LargeZipFile) as e:
         raise Failure(str(e),failed,published=published) from e
 
 
-def write_zip(path, files, root):
+def write_zip(path, files, root, *, verify_reference=None):
     # files are already the complete expected rooted output manifest.
     root_name(root)
     require(root+'/mod.json' in files and all(n.startswith(root+'/') for n in files),
@@ -427,7 +356,7 @@ def write_zip(path, files, root):
                 require(i.file_size==len(data),'output ZIP size mismatch: '+i.filename)
                 with z.open(i) as f:
                     require(f.read(len(data)+1)==data,'output ZIP bytes mismatch: '+i.filename)
-    publish_file(path,build,'ZIP')
+    publish_file(path,build,'ZIP',verify_reference=verify_reference)
 
 
 def write_report(path, text):
@@ -440,10 +369,13 @@ def outside_source(package, destination):
                 'destination must be outside the source Mod folder','OUTPUT_CONFLICT')
 
 
-def convert(files, root, main, output, name):
+def convert(files, root, main, output, name, *, context=None):
     package=as_package(files); files=package.models; mod_root=package.mod_root
     outside_source(package,output)
-    version_check(main); report=inspect_mod(package); pairs=report['pairs']
+    if context is None: context=catalog.ReferenceContext(root,main)
+    require(isinstance(context,catalog.ReferenceContext),'invalid reference context','REFERENCE_CHANGED')
+    context.begin(root,main)
+    report=inspect_mod(package); pairs=report['pairs']
     if report['unsupported']:
         # Metadata collision has precedence over other unsupported entries.
         row=next((p for p in report['unsupported'] if p['reason_code']=='METADATA_CONFLICT'),
@@ -459,10 +391,10 @@ def convert(files, root, main, output, name):
     require(all(p['status']=='MISSING_REFERENCE' and p['wismt'].startswith('romfs/') for p in pairs),'not all pairs are valid NS1 RomFS assets','UNSUPPORTED_FORMAT')
     out={}
     for p in pairs:
-        w,m=p['wismt'],p['wimdo']; donor=stock_file(root,w[6:]); mm,ww=patch_pair(files[m],files[w],donor)
-        out[m]=mm;out[w]=ww;p.update(status='CONVERTED_STATIC',reference_checked=True,stock_sha256=digest(donor),output_wismt_sha256=digest(ww),output_wimdo_sha256=digest(mm))
+        w,m=p['wismt'],p['wimdo']; donor,source_type=context.lookup(w[6:]); mm,ww=patch_pair(files[m],files[w],donor)
+        out[m]=mm;out[w]=ww;p.update(status='CONVERTED_STATIC',reference_checked=True,stock_sha256=digest(donor),stock_source_type=source_type,output_wismt_sha256=digest(ww),output_wimdo_sha256=digest(mm))
     out.update(package.attachments)
-    out['mod.json']=json.dumps({'name':name,'game':'3.0.1','version':VERSION,'description':'Offline model shader migration; in-game verification required.'},ensure_ascii=False,indent=2).encode('utf-8')
+    out['mod.json']=json.dumps({'name':name,'game':profiles.TARGET.version,'version':VERSION,'description':'Offline model shader migration; in-game verification required.'},ensure_ascii=False,indent=2).encode('utf-8')
     report['scope']='Static conversion completed; in-game validation is required.'
     rooted={mod_root+'/'+n:b for n,b in out.items()}
 
@@ -471,7 +403,7 @@ def convert(files, root, main, output, name):
         for a in report['attachments']:
             a.update(status='PRESERVED_UNCHANGED',output_sha256=digest(rooted[a['output_path']]))
 
-    try: write_zip(output,rooted,mod_root)
+    try: write_zip(output,rooted,mod_root,verify_reference=context.verify)
     except Failure as e:
         if e.published:
             mark_preserved(); e.result=report
