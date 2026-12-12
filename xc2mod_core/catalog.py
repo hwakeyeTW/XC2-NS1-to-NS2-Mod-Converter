@@ -118,10 +118,15 @@ class _Catalog:
         self._check_stamp(path,expected)
         try:
             with path.open('rb') as f:
-                if _stat_key(os.fstat(f.fileno()))!=expected[1]:
+                opened=_stat_key(os.fstat(f.fileno()))
+                # Path stat and handle fstat can report different timestamp precision
+                # or permission bits on Windows. Compare identity, type and size
+                # across APIs, and the full stamp within each API before/after IO.
+                before=expected[1]
+                if opened[:2]!=before[:2] or stat.S_IFMT(opened[2])!=stat.S_IFMT(before[2]) or opened[3]!=before[3]:
                     self._changed('opened reference file changed: '+path.name)
                 f.seek(offset); data=f.read(count)
-                if _stat_key(os.fstat(f.fileno()))!=expected[1]:
+                if _stat_key(os.fstat(f.fileno()))!=opened:
                     self._changed('reference file changed during read: '+path.name)
         except OSError:
             self._changed('reference file unavailable during read: '+path.name)

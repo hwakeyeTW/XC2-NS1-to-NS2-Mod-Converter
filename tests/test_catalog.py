@@ -108,7 +108,7 @@ class TestCatalog(unittest.TestCase):
     def loose(self,logical,data):
         p=self.root/logical; p.parent.mkdir(parents=True,exist_ok=True); p.write_bytes(data); return p
 
-    def fail(self,code,fn,*args,**kwargs):
+    def assert_rejected(self,code,fn,*args,**kwargs):
         with self.assertRaises(Failure) as caught: fn(*args,**kwargs)
         self.assertEqual(caught.exception.code,code); self.assertFalse(caught.exception.published)
         return caught.exception
@@ -130,6 +130,24 @@ class TestCatalog(unittest.TestCase):
         self.assertEqual((r['publication_state'],r['report_state']),('NOT_PUBLISHED','NOT_PUBLISHED'))
         self.assertFalse(self.output.exists()); self.assertFalse(self.report.exists())
 
+    def test_path_handle_metadata_api_differences(self):
+        from types import SimpleNamespace
+        p=self.loose(P1,self.donor); c=self.context(); stamp=catalog._stamp(p)
+        fstat=os.fstat
+        def observation(fd,*,inode_delta=0,time_delta=100):
+            s=fstat(fd)
+            return SimpleNamespace(st_dev=s.st_dev,st_ino=s.st_ino+inode_delta,
+                st_mode=s.st_mode^0o200,st_size=s.st_size,
+                st_mtime_ns=s.st_mtime_ns+time_delta,st_ctime_ns=s.st_ctime_ns+time_delta)
+        # Stable fstat observation with representation differing from path stat.
+        with mock.patch.object(catalog.os,'fstat',side_effect=observation):
+            self.assertEqual(c._read(p,stamp,len(self.donor)),self.donor)
+        with mock.patch.object(catalog.os,'fstat',side_effect=lambda fd:observation(fd,inode_delta=1)):
+            self.assert_rejected('REFERENCE_CHANGED',c._read,p,stamp,len(self.donor))
+        c=self.context(); calls=iter((100,200))
+        with mock.patch.object(catalog.os,'fstat',side_effect=lambda fd:observation(fd,time_delta=next(calls))):
+            self.assert_rejected('REFERENCE_CHANGED',c._read,p,stamp,len(self.donor))
+
     def test_profile_full_id_and_legacy_api(self):
         c=self.context(); self.assertIs(c.profile,profiles.TARGET)
         self.assertEqual((c.profile.title_id,c.profile.version,c.profile.build_id),('0100E95004038000','3.0.1',BUILD))
@@ -138,8 +156,8 @@ class TestCatalog(unittest.TestCase):
         for data in (good[:80],b'BAD0'+good[4:],good[:64+len(BUILD)-1]+bytes([BUILD[-1]^1])+good[64+len(BUILD):]):
             self.main.write_bytes(data)
             with self.subTest(data=data[:4]):
-                self.fail('FAILED',x.version_check,self.main)
-                self.fail('FAILED',self.context)
+                self.assert_rejected('FAILED',x.version_check,self.main)
+                self.assert_rejected('FAILED',self.context)
         self.main.write_bytes(good); self.assertIs(self.context().profile,profiles.TARGET)
 
     def test_full_index_exact_paths_and_record_oracle(self):
@@ -153,7 +171,7 @@ class TestCatalog(unittest.TestCase):
         with mock.patch.object(catalog,'build_arh_index',wraps=catalog.build_arh_index) as build:
             self.assertEqual(c.lookup(P1),(self.donor,'ARH_RAW')); self.assertEqual(c.lookup(P2),(self.donor2,'ARH_XBC1'))
             self.assertEqual(c.lookup('objects/test.wismt'),(b'other','ARH_RAW'))
-            self.fail('MISSING_REFERENCE',c.lookup,'test.wismt'); self.fail('UNSUPPORTED_FORMAT',c.lookup,'model/a/test.wismt.extra')
+            self.assert_rejected('MISSING_REFERENCE',c.lookup,'test.wismt'); self.assert_rejected('UNSUPPORTED_FORMAT',c.lookup,'model/a/test.wismt.extra')
             c.verify(); c.begin(self.root,self.main); self.assertEqual(c.lookup(P1),(self.donor,'ARH_RAW'))
             build.assert_called_once_with(data)
         self.assertEqual(c.index_build_count,1)
@@ -162,7 +180,7 @@ class TestCatalog(unittest.TestCase):
     def test_duplicates_and_loose_priority(self):
         data,expected=archive(self.root,[(P1,self.donor,0),(P1.upper(),self.donor2,2),(P2,self.donor2,0)])
         self.assertCountEqual(x.arh_matches(data,P1),expected[P1]); self.assertEqual(len(expected[P1]),2)
-        c=self.context(); self.fail('AMBIGUOUS_REFERENCE',c.lookup,P1)
+        c=self.context(); self.assert_rejected('AMBIGUOUS_REFERENCE',c.lookup,P1)
         self.loose(P1,self.donor); fresh=self.context()
         self.assertEqual(fresh.lookup(P1),(self.donor,'LOOSE')); self.assertEqual(fresh.index_build_count,0)
         self.assertEqual(fresh.lookup(P2),(self.donor2,'ARH_RAW')); fresh.verify(); self.assertEqual(fresh.index_build_count,1)
@@ -173,17 +191,17 @@ class TestCatalog(unittest.TestCase):
         with mock.patch.object(catalog,'build_arh_index',wraps=catalog.build_arh_index) as build:
             self.assertEqual(c.lookup(P1),(self.donor,'LOOSE')); c.verify(); c.begin(self.root,self.main)
             self.assertEqual(c.lookup(P1),(self.donor,'LOOSE')); build.assert_not_called()
-        self.assertEqual(c.index_build_count,0); self.fail('MISSING_REFERENCE',c.lookup,P2)
+        self.assertEqual(c.index_build_count,0); self.assert_rejected('MISSING_REFERENCE',c.lookup,P2)
         (self.root/'bf2.arh').write_bytes(b'invalid'); (self.root/'bf2.ard').write_bytes(b'invalid')
         self.assertEqual(self.context().lookup(P1),(self.donor,'LOOSE'))
 
     def test_invalid_index_and_selected_records(self):
         data,_=archive(self.root,[(P1,self.donor,0),(P2,self.donor2,2)])
         invalid=bytearray(data); struct.pack_into('<I',invalid,24,3)
-        self.fail('FAILED',catalog.build_arh_index,bytes(invalid))
+        self.assert_rejected('FAILED',catalog.build_arh_index,bytes(invalid))
         invalid=bytearray(data); eo=struct.unpack_from('<I',invalid,28)[0]; struct.pack_into('<Q',invalid,eo,2**63)
         (self.root/'bf2.arh').write_bytes(invalid); c=self.context()
-        self.fail('FAILED',c.lookup,P1); self.assertEqual(c.lookup(P2),(self.donor2,'ARH_XBC1'))
+        self.assert_rejected('FAILED',c.lookup,P1); self.assertEqual(c.lookup(P2),(self.donor2,'ARH_XBC1'))
         # A valid table with an invalid active terminal index must not silently lose a path.
         invalid=bytearray(data); to,ts=struct.unpack_from('<II',invalid,20)
         trie=bytearray(catalog.xor4(invalid[to:to+ts],0x12345678^0x0c0cacac))
@@ -191,18 +209,18 @@ class TestCatalog(unittest.TestCase):
             a,b=struct.unpack_from('<ii',trie,pos)
             if a>0 and b<0: struct.pack_into('<i',trie,pos,2**30); break
         invalid[to:to+ts]=catalog.xor4(trie,0x12345678^0x0c0cacac)
-        self.fail('FAILED',catalog.build_arh_index,bytes(invalid))
+        self.assert_rejected('FAILED',catalog.build_arh_index,bytes(invalid))
         (self.root/'bf2.arh').write_bytes(invalid); c=self.context()
-        self.fail('FAILED',c.lookup,P1); self.fail('REFERENCE_CHANGED',c.lookup,P2)
+        self.assert_rejected('FAILED',c.lookup,P1); self.assert_rejected('REFERENCE_CHANGED',c.lookup,P2)
 
     def test_isolation_and_wrong_context(self):
         archive(self.root,[(P1,b'first',0)]); other=self.tmp/'other'; other.mkdir()
         archive(other,[(P1,b'other',0)]); other_main=nso(self.tmp/'other-main')
         c=self.context(); d=catalog.ReferenceContext(other,other_main)
         self.assertEqual(c.lookup(P1),(b'first','ARH_RAW')); self.assertEqual(d.lookup(P1),(b'other','ARH_RAW'))
-        self.fail('REFERENCE_CHANGED',c.begin,other,other_main); self.fail('REFERENCE_CHANGED',c.begin,self.root,other_main)
+        self.assert_rejected('REFERENCE_CHANGED',c.begin,other,other_main); self.assert_rejected('REFERENCE_CHANGED',c.begin,self.root,other_main)
         self.output.write_bytes(b'prior')
-        self.fail('REFERENCE_CHANGED',x.convert,self.files,other,other_main,self.output,'name',context=c)
+        self.assert_rejected('REFERENCE_CHANGED',x.convert,self.files,other,other_main,self.output,'name',context=c)
         self.assertEqual(self.output.read_bytes(),b'prior'); self.assertFalse(self.report.exists())
         c.begin(self.root,self.main); self.assertEqual(c.lookup(P1),(b'first','ARH_RAW'))
         self.assertEqual((c.index_build_count,d.index_build_count),(1,1))
@@ -217,9 +235,9 @@ class TestCatalog(unittest.TestCase):
             changed=bytearray(original); changed[4]^=1; arh.write_bytes(changed)
             os.utime(arh,ns=(st.st_atime_ns,st.st_mtime_ns))
             self.assertEqual(catalog._stamp(arh),stamp); self.assertNotEqual(arh.read_bytes(),original)
-            e=self.fail('REFERENCE_CHANGED',c.begin,self.root,self.main); self.assertIn('bf2.arh content changed',str(e))
+            e=self.assert_rejected('REFERENCE_CHANGED',c.begin,self.root,self.main); self.assertIn('bf2.arh content changed',str(e))
             arh.write_bytes(original); os.utime(arh,ns=(st.st_atime_ns,st.st_mtime_ns))
-            self.fail('REFERENCE_CHANGED',c.lookup,P1); self.assertEqual(c.index_build_count,1)
+            self.assert_rejected('REFERENCE_CHANGED',c.lookup,P1); self.assertEqual(c.index_build_count,1)
             fresh=self.context(); self.assertEqual(fresh.lookup(P1),(self.donor,'ARH_RAW'))
 
     def test_change_during_first_index_build(self):
@@ -232,31 +250,31 @@ class TestCatalog(unittest.TestCase):
         with mock.patch.object(catalog,'_stat_key',side_effect=lambda s:key(s)[:-1]+(0,)):
             c=self.context()
             with mock.patch.object(catalog,'build_arh_index',side_effect=change) as builder:
-                e=self.fail('REFERENCE_CHANGED',c.lookup,P1); self.assertIn('bf2.arh content changed',str(e))
+                e=self.assert_rejected('REFERENCE_CHANGED',c.lookup,P1); self.assertIn('bf2.arh content changed',str(e))
                 builder.assert_called_once()
-            self.assertEqual(c.index_build_count,0); self.fail('REFERENCE_CHANGED',c.lookup,P1)
+            self.assertEqual(c.index_build_count,0); self.assert_rejected('REFERENCE_CHANGED',c.lookup,P1)
 
     def test_ard_identity_size_and_donor_content(self):
         archive(self.root,[(P1,self.donor,0)]); ard=self.root/'bf2.ard'; original=ard.read_bytes()
         c=self.context(); c.lookup(P1); ard.write_bytes(original+b'x')
-        self.fail('REFERENCE_CHANGED',c.lookup,P1)
+        self.assert_rejected('REFERENCE_CHANGED',c.lookup,P1)
         ard.write_bytes(original); c=self.context(); c.lookup(P1)
         replacement=self.root/'replacement'; replacement.write_bytes(original); st=ard.stat()
         os.utime(replacement,ns=(st.st_atime_ns,st.st_mtime_ns)); os.replace(replacement,ard)
-        self.fail('REFERENCE_CHANGED',c.begin,self.root,self.main)
+        self.assert_rejected('REFERENCE_CHANGED',c.begin,self.root,self.main)
         key=catalog._stat_key
         with mock.patch.object(catalog,'_stat_key',side_effect=lambda s:key(s)[:-1]+(0,)):
             c=self.context(); c.lookup(P1); stamp=catalog._stamp(ard); st=ard.stat()
             changed=bytearray(original); changed[-1]^=1; ard.write_bytes(changed); os.utime(ard,ns=(st.st_atime_ns,st.st_mtime_ns))
             self.assertEqual(catalog._stamp(ard),stamp)
-            e=self.fail('REFERENCE_CHANGED',c.verify); self.assertIn('donor content changed',str(e))
+            e=self.assert_rejected('REFERENCE_CHANGED',c.verify); self.assertIn('donor content changed',str(e))
 
     def test_nso_and_root_identity_change(self):
         self.loose(P1,self.donor); c=self.context(); c.lookup(P1)
-        nso(self.main,bytes(20)); self.fail('REFERENCE_CHANGED',c.verify)
+        nso(self.main,bytes(20)); self.assert_rejected('REFERENCE_CHANGED',c.verify)
         nso(self.main); c=self.context(); c.lookup(P1)
         old=self.tmp/'old-stock'; self.root.rename(old); self.root.mkdir(); self.loose(P1,self.donor)
-        self.fail('REFERENCE_CHANGED',c.begin,self.root,self.main)
+        self.assert_rejected('REFERENCE_CHANGED',c.begin,self.root,self.main)
         self.assertEqual(self.context().lookup(P1),(self.donor,'LOOSE'))
 
     def test_multipair_convert_reuse_report_and_zip(self):
@@ -312,7 +330,7 @@ class TestCatalog(unittest.TestCase):
             result=patch(*args); p.write_bytes(self.donor2); return result
         with mock.patch.object(x,'patch_pair',side_effect=change): self.check_no_publish('REFERENCE_CHANGED')
         p.unlink(); c=self.context(); c.lookup(P1); self.loose(P1,self.donor)
-        self.fail('REFERENCE_CHANGED',c.verify)
+        self.assert_rejected('REFERENCE_CHANGED',c.verify)
 
     def test_invalid_version_and_no_reference_cli(self):
         self.write_source(); before=self.source.read_bytes(); nso(self.main,bytes(20))
