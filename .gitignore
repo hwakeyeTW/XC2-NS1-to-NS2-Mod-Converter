@@ -33,3 +33,11 @@ dist/
 *.log
 sample-analysis.json
 test-results.txt
+
+# Other local game resources, packages and screenshots
+*.arc
+*.sar1
+*.rar
+*.ips
+*.pchtxt
+/screenshots/
