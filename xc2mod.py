@@ -27,9 +27,13 @@ def read_limited(path, limit=LIMIT):
     require(len(b)<=limit, f'file exceeds limit: {Path(path).name}')
     return b
 
-TITLE_ID = profiles.TARGET.title_id.lower()
-TITLE_PREFIXES = ((), (TITLE_ID,), ('contents', TITLE_ID),
-                  ('atmosphere', 'contents', TITLE_ID))
+TITLE_ID = profiles.TARGET.title_id.lower()  # Legacy target ID; not the input allowlist.
+# Source wrappers are packaging namespaces, not target versions or donor paths.
+# Exact ASCII hexadecimal IDs only; never infer other IDs from a common prefix.
+SOURCE_TITLE_IDS = ('0100e95004038000', '0100e95004039001')
+TITLE_PREFIXES = ((),) + tuple(prefix for tid in SOURCE_TITLE_IDS
+                             for prefix in ((tid,), ('contents', tid),
+                                            ('atmosphere', 'contents', tid)))
 CONTROL_NAMES = {'romfs', 'atmosphere', 'contents', 'exefs', 'cheats',
                  'exefs_patches', '.ard', 'opts'}
 PASSIVE_EXTENSIONS = {'.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp',

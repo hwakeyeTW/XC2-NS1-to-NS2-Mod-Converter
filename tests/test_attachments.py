@@ -514,4 +514,212 @@ class TestAttachments(unittest.TestCase):
         self.assert_component_length_rejected(q,bad); self.assertEqual(q.read_bytes(),before)
 
 
+
+    # XC2-020: literal source IDs/paths are independent of the production allowlist.
+    def title_resources(self):
+        return ('romfs', *(
+            resource for tid in ('0100E95004038000','0100e95004038000',
+                                 '0100E95004039001','0100e95004039001')
+            for resource in (tid+'/RoMfS','CoNtEnTs/'+tid+'/romfs',
+                             'AtMoSpHeRe/CONTENTS/'+tid+'/ROMFS')))
+
+    def title_rows(self,wrapper,resource):
+        # Real directory entries as well as inferred parents; no game assets.
+        prefix=wrapper+'/' if wrapper else ''
+        parts=(prefix+resource).split('/')
+        return self.rows(wrapper,resource)+[('/'.join(parts[:i]),None)
+                                           for i in range(1,len(parts)+1)]
+
+    def title_projection(self,report):
+        # Only the input spellings differ between equivalent wrappers; every
+        # logical/output path and all other report fields remain comparable.
+        result=dict(report)
+        for field in ('files','attachments'):
+            rows=[dict(row) for row in report[field]]
+            for row in rows: row.pop('input_path')
+            result[field]=sorted(rows,key=lambda row:row['logical_path'])
+        return result
+
+    def title_failure(self,source,code):
+        before=(source.read_bytes() if source.is_file() else
+                {p.relative_to(source).as_posix():p.read_bytes() for p in source.rglob('*') if p.is_file()})
+        rc,r=self.cli(source,analyze=True)
+        self.assertEqual(rc,2); self.assertEqual(r['reason_code'],code)
+        self.assertEqual((r['publication_state'],r['report_state']),('NOT_REQUESTED','NOT_PUBLISHED'))
+        self.assertFalse(self.output.exists()); self.assertFalse(self.report.exists())
+        self.assert_rejected(source,code)
+        self.output.write_bytes(b'existing output')
+        rc,r=self.cli(source)
+        self.assertEqual(rc,2); self.assertEqual(r['reason_code'],code)
+        self.assertEqual((r['publication_state'],r['report_state']),('NOT_PUBLISHED','NOT_PUBLISHED'))
+        self.assertEqual(self.output.read_bytes(),b'existing output'); self.assertFalse(self.report.exists())
+        self.output.unlink()
+        self.assertEqual(before,source.read_bytes() if source.is_file() else
+                         {p.relative_to(source).as_posix():p.read_bytes() for p in source.rglob('*') if p.is_file()})
+
+    def test_source_title_wrapper_zip_folder_matrix(self):
+        stock=(self.stock/LOGICAL).read_bytes(); main=self.main.read_bytes()
+        for wrapper in ('','\u6a21\u7d44 Title'):
+            root=wrapper or 'Package'; expected=None
+            for i,resource in enumerate(self.title_resources()):
+                with self.subTest(wrapper=wrapper,resource=resource):
+                    parent=self.root/('case-'+str(bool(wrapper))+'-'+str(i)); parent.mkdir()
+                    rows=self.title_rows(wrapper,resource)
+                    a=self.archive(rows,str(parent.relative_to(self.root)/'Package.zip'))
+                    b=self.folder(rows,str(parent.relative_to(self.root)/'Package'))
+                    # The existing helper verifies actual manifest/CRC/payload,
+                    # exact input paths, attachments and one exact donor lookup.
+                    actual=self.positive(a,root,wrapper,resource)
+                    self.assertEqual(actual,self.positive(b,root,wrapper,resource))
+                    data,report=actual
+                    pair=report['pairs'][0]
+                    self.assertEqual(pair['stock_source_type'],'LOOSE')
+                    self.assertEqual(pair['stock_sha256'],hashlib.sha256(stock).hexdigest())
+                    self.assertEqual((pair['wimdo'],pair['wismt']),(MODEL,STREAM))
+                    rc,analysis=self.cli(a,analyze=True,report=False)
+                    self.assertEqual(rc,0); self.assertNotIn('stock_source_type',analysis['pairs'][0])
+                    inputs={row['logical_path']:row['input_path'] for row in analysis['files']}
+                    self.assertEqual(inputs[MODEL],(wrapper+'/' if wrapper else '')+resource+'/Model/BL/TEST.WIMDO')
+                    self.assertEqual(inputs[STREAM],(wrapper+'/' if wrapper else '')+resource+'/Model/BL/TEST.WISMT')
+                    projected=(data,self.title_projection(report),self.title_projection(analysis))
+                    if expected is None: expected=projected
+                    else: self.assertEqual(projected,expected)
+        self.assertEqual((self.stock/LOGICAL).read_bytes(),stock); self.assertEqual(self.main.read_bytes(),main)
+
+    def test_source_title_wrapper_real_7z_matrix(self):
+        resources=('romfs','0100E95004038000/romfs','contents/0100e95004038000/romfs',
+                   'atmosphere/contents/0100E95004038000/romfs',
+                   '0100e95004039001/romfs','CoNtEnTs/0100E95004039001/RoMfS',
+                   'AtMoSpHeRe/CONTENTS/0100e95004039001/ROMFS')
+        for wrapper in ('','Inner Mod'):
+            expected=None
+            for i,resource in enumerate(resources):
+                with self.subTest(wrapper=wrapper,resource=resource):
+                    parent=self.root/('seven-'+str(bool(wrapper))+'-'+str(i)); parent.mkdir()
+                    rows=self.title_rows(wrapper,resource)
+                    p=parent/'Package.7z'; write_7z(p,rows)
+                    a=self.archive(rows,str(parent.relative_to(self.root)/'Package.zip'))
+                    root=wrapper or 'Package'
+                    actual=self.positive(p,root,wrapper,resource)
+                    self.assertEqual(actual,self.positive(a,root,wrapper,resource))
+                    projected=(actual[0],self.title_projection(actual[1]))
+                    if expected is None: expected=projected
+                    else: self.assertEqual(projected,expected)
+        for i,rows in enumerate((self.rows('Inner Mod','contents/0100E95004039002/romfs'),
+                                 self.rows('Inner Mod','contents/0100E95004039001/romfs')+
+                                 [('Inner Mod/contents/0100E95004038000/romfs',None)])):
+            p=self.root/f'bad-title-{i}.7z'; write_7z(p,rows); self.title_failure(p,'INVALID_MOD_ROOT')
+
+    def test_source_title_wrapper_rejections(self):
+        variants=[]
+        for tid in ('0100E95004039002','0100E95004038800','0100E95004038001','0100E95104038000',
+                    '0000000000000000'):
+            for resource in (tid+'/romfs','contents/'+tid+'/romfs','atmosphere/contents/'+tid+'/romfs'):
+                variants.extend(self.rows(wrapper,resource) for wrapper in ('','Inner Mod'))
+        variants.extend([
+            self.rows('Inner Mod','contents/0100E9500403900\uFF11/romfs'),
+            self.rows('Outer/Inner','contents/0100E95004039001/romfs'),
+            self.rows('Inner Mod','contents/0100E95004039001/Extra/romfs'),
+            self.rows('Inner Mod','contents/0100E95004039001/romfs')+[('Outside.txt',b'x')],
+            self.rows('Inner Mod','contents/0100E95004039001/romfs')+[('Unrelated',None)],
+            self.rows('Inner Mod','contents/0100E95004039001/romfs')+[('Inner Mod/romfs',None)],
+            self.rows('Inner Mod','contents/0100E95004039001/romfs')+[('Inner Mod/contents/0100E95004038000/romfs',None)],
+            self.rows('Inner Mod','contents/0100E95004039001/romfs')+[('Inner Mod/0100E95004039001/romfs',None)],
+            self.rows('','contents/0100E95004039001/romfs')+[('romfs/Model/BL/TEST.WIMDO',self.model),
+                                                            ('romfs/Model/BL/TEST.WISMT',self.stream)],
+            self.rows('','contents/0100E95004039001/romfs')+[('contents/0100E95004038000/romfs/Model/BL/TEST.WIMDO',self.model),
+                                                                             ('contents/0100E95004038000/romfs/Model/BL/TEST.WISMT',self.stream)],
+        ])
+        stock=(self.stock/LOGICAL).read_bytes(); main=self.main.read_bytes()
+        for i,rows in enumerate(variants):
+            with self.subTest(case=i):
+                a=self.archive(rows,f'BadTitle{i}.zip'); b=self.folder(rows,f'BadTitle{i}')
+                self.title_failure(a,'INVALID_MOD_ROOT'); self.title_failure(b,'INVALID_MOD_ROOT')
+        self.assertEqual((self.stock/LOGICAL).read_bytes(),stock); self.assertEqual(self.main.read_bytes(),main)
+
+    def test_dlc_wrapper_original_guardrails(self):
+        resource='contents/0100E95004039001/romfs'; prefix='Inner Mod/'
+        rows=self.rows('Inner Mod',resource)
+        for i,(name,data,code) in enumerate((
+            (prefix+'mod.json',b'{}','METADATA_CONFLICT'),
+            (prefix+'docs/Run.exe',b'x','UNSUPPORTED_FORMAT'),
+            (prefix+'contents/0100E95004039002/README',b'x','UNSUPPORTED_FORMAT'),
+            (prefix+resource+'/data.bdat',b'x','UNSUPPORTED_FORMAT'),
+            (prefix+'docs/../Escape.txt',b'x','FAILED'),
+            (prefix+'docs/CON.txt',b'x','FAILED'),
+            (prefix+resource+'/model/bl/test.wimdo',b'x','FAILED'),
+        )):
+            with self.subTest(name=name):
+                p=self.archive(rows+[(name,data)],f'Guard{i}.zip')
+                with mock.patch.object(x.catalog.ReferenceContext,'lookup',side_effect=AssertionError('unexpected donor lookup')):
+                    self.assert_rejected(p,code)
+
+    def test_dlc_wrapper_exact_donor_and_target(self):
+        import struct
+        from test_converter import make_arh
+        resource='contents/0100E95004039001/romfs'
+        plain=self.archive(self.rows('Inner Mod'),'Plain.zip')
+        dlc=self.archive(self.rows('Inner Mod',resource),'DLC.zip')
+        donor=self.stock/LOGICAL; stock=donor.read_bytes(); main=self.main.read_bytes()
+        original=(plain.read_bytes(),dlc.read_bytes())
+        expected=None
+        for kind in ('LOOSE','ARH_RAW','ARH_XBC1'):
+            with self.subTest(kind=kind):
+                if kind!='LOOSE':
+                    if donor.exists(): donor.unlink()
+                    make_arh(self.stock,stock,0 if kind=='ARH_RAW' else 2)
+                before={p.relative_to(self.stock).as_posix():p.read_bytes()
+                        for p in self.stock.rglob('*') if p.is_file()}
+                a=self.positive(plain,'Inner Mod','Inner Mod')
+                b=self.positive(dlc,'Inner Mod','Inner Mod',resource)
+                self.assertEqual(a[0],b[0])
+                self.assertEqual(self.title_projection(a[1]),self.title_projection(b[1]))
+                self.assertEqual(b[1]['pairs'][0]['stock_source_type'],kind)
+                self.assertEqual(b[1]['pairs'][0]['stock_sha256'],hashlib.sha256(stock).hexdigest())
+                if expected is None: expected=b[0]
+                else: self.assertEqual(b[0],expected)
+                self.assertEqual(before,{p.relative_to(self.stock).as_posix():p.read_bytes()
+                                         for p in self.stock.rglob('*') if p.is_file()})
+        # A DLC-prefixed file is not an alternate donor namespace.
+        (self.stock/'bf2.arh').unlink(); (self.stock/'bf2.ard').unlink()
+        alternate=self.stock/'0100E95004039001'/LOGICAL
+        alternate.parent.mkdir(parents=True); alternate.write_bytes(stock)
+        self.assert_rejected(dlc,'MISSING_REFERENCE')
+        make_arh(self.stock,stock,0)
+        arh=self.stock/'bf2.arh'; data=bytearray(arh.read_bytes())
+        to,ts=struct.unpack_from('<II',data,20); key=struct.unpack_from('<I',data,36)[0]^0x0c0cacac
+        trie=bytearray(x.xor4(data[to:to+ts],key)); struct.pack_into('<ii',trie,8*ord('M'),1,-1)
+        data[to:to+ts]=x.xor4(trie,key); arh.write_bytes(data)
+        self.assertEqual(len(x.arh_matches(data,LOGICAL)),2); self.assert_rejected(dlc,'AMBIGUOUS_REFERENCE')
+        donor.write_bytes(stock)
+        self.main.write_bytes(b'NSO0'+bytes(92)); self.assert_rejected(dlc,'FAILED')
+        self.main.write_bytes(main)
+        _,bad=make_pair(63,[b'gOther',b'U_Material s1'])
+        donor.write_bytes(bad); self.assert_rejected(dlc,'UNSUPPORTED_FORMAT')
+        self.assertEqual((plain.read_bytes(),dlc.read_bytes()),original)
+        self.assertEqual(alternate.read_bytes(),stock); self.assertEqual(self.main.read_bytes(),main)
+
+    def test_dlc_wrapper_report_recovery_and_no_replace(self):
+        resource='contents/0100E95004039001/romfs'
+        p=self.archive(self.rows('Inner Mod',resource))
+        before=p.read_bytes(); stock=(self.stock/LOGICAL).read_bytes(); main=self.main.read_bytes()
+        expected,report=self.positive(p,'Inner Mod','Inner Mod',resource)
+        link=os.link
+        def fail_report(src,dst):
+            if Path(dst)==self.report: raise OSError(errno.EOPNOTSUPP,'synthetic report failure')
+            return link(src,dst)
+        with mock.patch.object(x.os,'link',fail_report): rc,r=self.cli(p)
+        self.assertEqual(rc,2); self.assertEqual(r['reason_code'],'REPORT_PUBLICATION_FAILED')
+        self.assertEqual((r['publication_state'],r['report_state']),('PUBLISHED','NOT_PUBLISHED'))
+        self.assertFalse(self.report.exists()); self.assertEqual(r['output'],str(self.output))
+        self.assertIn('recovery',r); self.check_output('Inner Mod',r['result'])
+        report['report_state']='NOT_PUBLISHED'; self.assertEqual(r['result'],report)
+        self.assertEqual(self.output.read_bytes(),expected)
+        rc,r=self.cli(p,report=False)
+        self.assertEqual(rc,2); self.assertEqual(r['reason_code'],'OUTPUT_CONFLICT')
+        self.assertEqual(self.output.read_bytes(),expected); self.assertFalse(self.report.exists())
+        self.assertEqual(p.read_bytes(),before); self.assertEqual((self.stock/LOGICAL).read_bytes(),stock)
+        self.assertEqual(self.main.read_bytes(),main)
+
+
 if __name__=='__main__': unittest.main()
