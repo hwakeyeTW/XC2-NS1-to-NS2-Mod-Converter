@@ -115,12 +115,12 @@ $archiveRC = $LASTEXITCODE
 
 ### 4.3 靜態 ZIP 檢核及 no-replace
 
-只對已存在的結果做唯讀檢核。選擇實際測試的 ZIP/JSON；若兩種參照都測，分別執行。`-m zipfile -t` 僅檢查 ZIP 完整性；下面的簡單 Python 命令另列成員與 mod.json（在本機查看，不上傳輸出）。
+只對已存在的結果做唯讀檢核。選擇實際測試的 ZIP/JSON；若兩種參照都測，分別執行。以下直接呼叫 `ZipFile.testzip()`，以 RC 及 CRC PASS/FAIL 判定完整性（避免 `-m zipfile -t` 在某些 CRC 錯誤下仍回傳 RC0）；另列成員與 mod.json，並對照 CLI 報告中的成員 SHA-256（僅在本機查看，不上傳輸出）。
 
 ```powershell
 $zip = $looseZip
 $report = $looseReport
-py -3 -m zipfile -t "$zip"
+py -3 -c "import sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); bad=z.testzip(); z.close(); print('CRC PASS' if bad is None else 'CRC FAIL'); sys.exit(0 if bad is None else 1)" "$zip"
 $zipTestRC = $LASTEXITCODE
 py -3 -c "import sys,zipfile,json; z=zipfile.ZipFile(sys.argv[1]); print('Members:',z.namelist()); print('Metadata:',json.loads(z.read('mod.json'))); z.close()" "$zip"
 $metaRC = $LASTEXITCODE
@@ -128,9 +128,12 @@ $r = Get-Content -LiteralPath "$report" -Raw -Encoding UTF8 | ConvertFrom-Json
 $r.tool
 $r.target
 $r.pairs | Group-Object status | Select-Object Name, Count
+# 僅對全部 pair 均 CONVERTED_STATIC 且 report/ZIP 均存在的 CLI 結果執行
+py -3 -c "import sys,zipfile,json,hashlib; r=json.load(open(sys.argv[2],encoding='utf-8')); z=zipfile.ZipFile(sys.argv[1]); bad=[p[k] for p in r['pairs'] for k in ('wimdo','wismt') if hashlib.sha256(z.read(p[k])).hexdigest()!=p['output_'+k+'_sha256']]; z.close(); print('Hash mismatches:',len(bad)); sys.exit(1 if bad else 0)" "$zip" "$report"
+$hashCheckRC = $LASTEXITCODE
 ```
 
-對照來源所預期的完整模型配對，確認每對 WIMDO/WISMT 均存在、路徑可對應、無額外或遺漏成員、mod.json 位於 ZIP 根且 game=3.0.1、version 與工具一致。alpha.1 現行成員為根的 mod.json 與 romfs/...，不是 #7 尚未交付的單一具名根。ZIP CRC OK 只表示封包可讀；與全部配對狀態及預期結構一致才填 STATIC PASS。檢查報告中的 output_wimdo_sha256/output_wismt_sha256 與本機 ZIP 內檔案如有差異即 FAIL；不要公開這些實際資產雜湊。若兩種 stock 是同一原版內容，兩次配對輸出可在本機按 member 雜湊比較；不一致須保留觀察，不武斷宣稱等價。
+對照來源所預期的完整模型配對，確認每對 WIMDO/WISMT 均存在、路徑可對應、無額外或遺漏成員、mod.json 位於 ZIP 根且 game=3.0.1、version 與工具一致。alpha.1 現行成員為根的 mod.json 與 romfs/...，不是 #7 尚未交付的單一具名根。ZIP CRC OK 只表示封包可讀；與全部配對狀態及預期結構一致才填 STATIC PASS。CLI report 成員雜湊檢查須 Hash mismatches: 0 且 RC0；讀取例外或不相符即 FAIL；不要公開這些實際資產雜湊。若兩種 stock 是同一原版內容，兩次配對輸出可在本機按 member 雜湊比較；不一致須保留觀察，不武斷宣稱等價。
 
 可選 no-replace 檢查：僅針對本次 QA 自己生成且已確認成功的 ZIP，使用同一來源、main、原參照根及同一 output，再提供一個新 report 路徑；不要對真實既有重要輸出做負例。預期 RC2、原 ZIP 的 SHA-256 不變，新 report 不應產生。
 
