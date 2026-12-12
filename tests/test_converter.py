@@ -250,4 +250,102 @@ class TestPublication(unittest.TestCase):
         rc,r=self.cli(['convert',str(self.source),'--stock-romfs',str(self.root),'--main',str(self.main),'--output',str(self.output),'--report',str(self.output)])
         self.assertEqual(rc,2); self.assertEqual(r['reason_code'],'OUTPUT_CONFLICT'); self.assertFalse(self.output.exists())
 
+class TestCoreModules(unittest.TestCase):
+    def test_independent_import_orders(self):
+        import subprocess, sys
+        root=Path(__file__).resolve().parents[1]
+        code="""
+import importlib, sys
+sys.path.insert(0, sys.argv[1])
+for name in sys.argv[2:]:
+    importlib.import_module('xc2mod_core.'+name)
+assert 'xc2mod' not in sys.modules
+assert 'gui' not in sys.modules and 'tkinter' not in sys.modules
+"""
+        with tempfile.TemporaryDirectory() as td:
+            for order in (('formats','model'),('model','formats')):
+                with self.subTest(order=order):
+                    result=subprocess.run([sys.executable,'-I','-B','-c',code,str(root),*order],
+                                          cwd=td,capture_output=True,text=True,timeout=20)
+                    self.assertEqual(result.returncode,0,result.stderr)
+                    self.assertEqual(result.stdout,''); self.assertEqual(result.stderr,'')
+                    self.assertEqual(list(Path(td).iterdir()),[])
+
+    def test_shared_failure_and_legacy_exports(self):
+        import inspect
+        import xc2mod_core as common
+        from xc2mod_core import formats, model
+        self.assertIs(x.Failure,common.Failure); self.assertIs(x.require,common.require)
+        self.assertIs(formats.require,common.require); self.assertIs(model.require,common.require)
+        self.assertEqual(x.LIMIT,256*1024**2); self.assertEqual(x.STREAM0_LIMIT,64*1024**2)
+        self.assertEqual(x.LIMIT,formats.LIMIT); self.assertEqual(x.STREAM0_LIMIT,model.STREAM0_LIMIT)
+        signatures={'u32':'(b, o)','put':'(b, o, v)','align':'(n, a)',
+                    'inflate':f'(data, expected, limit={x.LIMIT})',
+                    'xbc1':f'(block, expected=None, limit={x.LIMIT})',
+                    'parse_drsm':'(b)','mx_offset':'(m, d, w)','shader_names':'(chunk, count)'}
+        for name,signature in signatures.items():
+            with self.subTest(name=name):
+                self.assertIs(getattr(x,name),getattr(formats,name))
+                self.assertEqual(str(inspect.signature(getattr(formats,name))),signature)
+        self.assertIs(x.SYMBOLS,formats.SYMBOLS)
+        self.assertIs(x.patch_pair,model.patch_pair)
+        self.assertEqual(str(inspect.signature(model.patch_pair)),'(model, mod, stock)')
+        with self.assertRaises(x.Failure) as caught:
+            formats.u32(b'',0)
+        self.assertEqual((caught.exception.code,caught.exception.published,caught.exception.result,str(caught.exception)),
+                         ('FAILED',False,None,'u32 outside buffer'))
+        failure=common.Failure('synthetic','TEST',published=True)
+        self.assertEqual((failure.code,failure.published,failure.result,str(failure)),
+                         ('TEST',True,None,'TEST: synthetic; artifact already published'))
+
+    def test_fixed_base_payload_and_report(self):
+        import hashlib, sys
+        from xc2mod_core import model as core_model
+        # Synthetic stored DEFLATE input avoids dependency on the fixture
+        # compressor's choices. Expected hashes were captured by executing
+        # fixed Base 29982b86aa234a929bf7e63b46ef52563e0a5e0948fdd2a5fd17540a5b4e7b09.
+        def stored_wrap(raw):
+            payload=b'\x78\x01\x01'+struct.pack('<HH',len(raw),len(raw)^0xffff)+raw+struct.pack('>I',zlib.adler32(raw)&0xffffffff)
+            header=bytearray(48); struct.pack_into('<4sIII',header,0,b'xbc1',1,len(raw),len(payload))
+            block=bytes(header)+payload
+            return block+bytes((-len(block))%16)
+        with mock.patch.object(sys.modules[__name__],'wrap',stored_wrap):
+            m,w=make_pair(15,[b'gColor vTex1 s0',b'U_Material s1'])
+            _,stock=make_pair(63,[b'gColor vTex1 s0 gMotion',b'U_Material s1 gMotion'],80)
+        def sha(data): return hashlib.sha256(data).hexdigest()
+        expected_model='eb8ae66d355ae2bf66823a16d0c92304243bf8e1a90585e2b04f8007bc6cf416'
+        expected_stream='79b5b9dc37bc9689961b51300750b663bc9258674594acd4aada0710ce9f3a2d'
+        mm,ww=core_model.patch_pair(m,w,stock)
+        self.assertEqual((len(mm),sha(mm),len(ww),sha(ww)),(252,expected_model,640,expected_stream))
+        self.assertEqual(x.patch_pair(m,w,stock),(mm,ww))
+        with tempfile.TemporaryDirectory() as td:
+            p=Path(td); source=p/'source.zip'; root='Core Mod'
+            attachment='docs/\u8aaa\u660e.TXT'; data=b'\xef\xbb\xbfline\r\n\x00\xff'
+            with zipfile.ZipFile(source,'w') as z:
+                for name,b in ((MODEL,m),(STREAM,w),(attachment,data)):
+                    z.writestr(root+'/'+name,b)
+            main=p/'main'; nso=bytearray(96); nso[:4]=b'NSO0'; nso[64:64+len(x.BUILD_ID)]=x.BUILD_ID; main.write_bytes(nso)
+            donor=p/LOGICAL; donor.parent.mkdir(parents=True); donor.write_bytes(stock)
+            output=p/'out.zip'; report=p/'report.json'
+            original={f:f.read_bytes() for f in (source,main,donor)}
+            out,err=io.StringIO(),io.StringIO()
+            args=['convert',str(source),'--stock-romfs',str(p),'--main',str(main),
+                  '--output',str(output),'--report',str(report),'--name','Core Display']
+            with redirect_stdout(out),redirect_stderr(err): rc=x.main(args)
+            self.assertEqual(rc,0); self.assertEqual(err.getvalue(),'')
+            result=json.loads(out.getvalue()); self.assertEqual(result,json.loads(report.read_text(encoding='utf8')))
+            canonical=json.dumps(result,ensure_ascii=True,sort_keys=True,separators=(',',':')).encode('ascii')
+            self.assertEqual(sha(canonical),'9509e5b2d6c6413cd132b39d7cdf2de0824d20f561d52b1f22230124d5048ccb')
+            self.assertEqual((result['publication_state'],result['report_state']),('PUBLISHED','PUBLISHED'))
+            with zipfile.ZipFile(output) as z:
+                self.assertIsNone(z.testzip())
+                self.assertEqual(set(z.namelist()),rooted_entries(root)|{root+'/docs/',root+'/'+attachment})
+                self.assertEqual(len(z.namelist()),9)
+                self.assertEqual(z.read(root+'/'+MODEL),mm); self.assertEqual(z.read(root+'/'+STREAM),ww)
+                self.assertEqual(z.read(root+'/'+attachment),data)
+                self.assertEqual(json.loads(z.read(root+'/mod.json')),{'name':'Core Display','game':'3.0.1',
+                    'version':'0.1.0-alpha.1','description':'Offline model shader migration; in-game verification required.'})
+            for f,b in original.items(): self.assertEqual(f.read_bytes(),b)
+
+
 if __name__=='__main__':unittest.main()
