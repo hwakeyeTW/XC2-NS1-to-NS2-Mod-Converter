@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Offline XC2 model-pair migration prototype. See README and NOTICE."""
 from __future__ import annotations
-import argparse, ctypes as C, ctypes.util, hashlib, json, os, re, stat, struct, sys, tempfile, zipfile, zlib
+import argparse, ctypes as C, ctypes.util, hashlib, json, os, re, stat, struct, sys, tempfile, unicodedata, zipfile, zlib
 from pathlib import Path, PurePosixPath
 
 VERSION = '0.1.0-alpha.1'
@@ -38,23 +38,162 @@ def read_limited(path, limit=LIMIT):
     require(len(b)<=limit, f'file exceeds limit: {Path(path).name}')
     return b
 
+TITLE_ID = '0100e95004038000'
+TITLE_PREFIXES = ((), (TITLE_ID,), ('contents', TITLE_ID),
+                  ('atmosphere', 'contents', TITLE_ID))
+CONTROL_NAMES = {'romfs', 'atmosphere', 'contents', 'exefs', 'cheats',
+                 'exefs_patches', '.ard', 'opts'}
+PASSIVE_EXTENSIONS = {'.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp',
+                      '.txt', '.md', '.pdf'}
+PASSIVE_NAMES = {'readme', 'license', 'notice', 'copying', 'changelog'}
+DEVICES = {'CON', 'PRN', 'AUX', 'NUL', 'CONIN$', 'CONOUT$',
+           *(f'{p}{i}' for p in ('COM', 'LPT') for i in '123456789\u00b9\u00b2\u00b3')}
+
+
 def safe_name(n):
     n=n.replace('\\','/')
     require(n and not n.startswith('/') and '\x00' not in n, 'absolute/invalid archive path')
-    parts=n.rstrip('/').split('/')
-    require(all(p not in ('','.','..') and not any(c in p for c in ':*?"<>|') and not p.endswith((' ','.')) and not any(ord(c)<32 for c in p) for p in parts), f'unsafe archive path: {n!r}')
-    require(all(p.split('.')[0].upper() not in {'CON','PRN','AUX','NUL',*(f'COM{i}' for i in range(1,10)),*(f'LPT{i}' for i in range(1,10))} for p in parts), 'reserved Windows name')
+    if n.endswith('/'): n=n[:-1]
+    parts=n.split('/')
+    require(all(p not in ('','.','..') and not any(c in p for c in ':*?"<>|') and
+                not p.endswith((' ','.')) and not any(ord(c)<32 or 0xd800<=ord(c)<=0xdfff for c in p)
+                for p in parts), f'unsafe archive path: {n!r}')
+    require(all(p.split('.')[0].rstrip(' ').upper() not in DEVICES for p in parts),
+            'reserved Windows name')
+    # A portable component must fit both Windows UTF-16 and UTF-8 byte limits.
+    # Check the actual spelling (including any suffix), never the collision key.
+    for p in parts:
+        units=len(p.encode('utf-16-le'))//2; size=len(p.encode('utf-8'))
+        require(units<=255 and size<=255,
+                f'path component {p!r}: UTF-16 {units} code units, UTF-8 {size} bytes; maximum 255 each',
+                'PATH_COMPONENT_TOO_LONG')
     return '/'.join(parts)
 
-def normalize(n):
-    parts=safe_name(n).split('/')
-    low=[p.lower() for p in parts]
-    if 'romfs' in low:
-        i=low.index('romfs')
-        require(i<len(parts)-1, 'empty romfs path')
-        # Keep only the actual RomFS-relative path. Do not infer loose-file destinations.
-        return 'romfs/'+'/'.join(parts[i+1:])
-    return '/'.join(parts)
+
+def path_key(n):
+    # Conservative case-insensitive, canonically equivalent collision key.
+    # Never use it as an attachment's spelling.
+    return unicodedata.normalize('NFC', unicodedata.normalize('NFC', n).upper().casefold())
+
+
+def control_name(n):
+    return n.casefold() in CONTROL_NAMES or re.fullmatch(r'[0-9a-fA-F]{16}', n) is not None
+
+
+def root_name(n):
+    require(safe_name(n)==n and '/' not in n and not control_name(n) and
+            path_key(n)!='mod.json', f'unsafe or reserved Mod root: {n!r}', 'INVALID_MOD_ROOT')
+    return n
+
+
+def entry_tree(rows):
+    """Validate explicit entries AND inferred parents, before any normalization."""
+    nodes={}; files={}; explicit=set()
+    for raw,data in rows:
+        n=safe_name(raw)
+        require(n not in explicit, 'duplicate entry: '+n)
+        explicit.add(n)
+        parts=n.split('/')
+        for i in range(1,len(parts)+1):
+            p='/'.join(parts[:i]); is_dir=i<len(parts) or data is None
+            key=path_key(p)
+            if key in nodes:
+                previous,previous_dir=nodes[key]
+                require(previous==p, 'duplicate Windows-equivalent path: '+p)
+                require(previous_dir==is_dir, 'file-directory conflict: '+p)
+            else:
+                nodes[key]=(p,is_dir)
+        if data is not None: files[n]=data
+    return nodes,files
+
+
+class ModPackage:
+    def __init__(self, root, models, attachments, unsupported, paths, source_dir=None):
+        self.mod_root=root
+        self.models=models
+        self.attachments=attachments
+        self.unsupported=unsupported
+        self.paths=paths
+        self.source_dir=source_dir
+
+
+def resolve_package(rows, fallback, source_dir=None):
+    nodes,files=entry_tree(rows)
+    require(files, 'empty package')
+    locations=[]
+    for n,is_dir in nodes.values():
+        if not is_dir or n.split('/')[-1].lower()!='romfs': continue
+        parts=n.split('/')
+        prefix=tuple(p.lower() for p in parts[:-1])
+        if prefix in TITLE_PREFIXES:
+            locations.append(('',n))
+        elif prefix and prefix[1:] in TITLE_PREFIXES and not control_name(parts[0]):
+            locations.append((parts[0],n))
+        else:
+            raise Failure('unrecognized RomFS wrapper: '+n, 'INVALID_MOD_ROOT')
+    require(len(locations)<=1, 'ambiguous or multiple RomFS locations', 'INVALID_MOD_ROOT')
+    wrapper,resource=locations[0] if locations else ('',None)
+    root=root_name(wrapper or fallback)
+    prefix=wrapper+'/' if wrapper else ''
+    if wrapper:
+        require(all(n==wrapper or n.startswith(prefix) for n,_ in nodes.values()),
+                'entry outside the unique Mod root', 'INVALID_MOD_ROOT')
+
+    models={}; attachments={}; unsupported=[]; paths={}
+    def reject(n,logical,reason,code='UNSUPPORTED_FORMAT'):
+        row={'path':logical,'input_path':n,'logical_path':logical,'output_path':None,
+             'status':'UNSUPPORTED','reason':reason,'reason_code':code}
+        if n in files: row.update(bytes=len(files[n]),sha256=digest(files[n]))
+        unsupported.append(row)
+
+    # Files in the accepted resource location use the original model lookup
+    # convention; other paths retain their exact spelling relative to the root.
+    for n,b in sorted(files.items()):
+        logical=n[len(prefix):]
+        in_romfs=resource is not None and n.startswith(resource+'/')
+        if in_romfs:
+            logical=safe_name('romfs/'+n[len(resource)+1:].lower())
+        parts=logical.split('/')
+        suffix=PurePosixPath(logical).suffix.lower()
+        paths[n]=logical
+        if in_romfs and suffix in ('.wimdo','.wismt'):
+            require(logical not in models, 'duplicate normalized model path: '+logical)
+            models[logical]=b
+        elif path_key(parts[0])=='mod.json':
+            reject(n,logical,'existing mod.json conflicts with generated metadata','METADATA_CONFLICT')
+        elif in_romfs or any(control_name(p) for p in parts):
+            reject(n,logical,'unsupported game or control resource')
+        elif suffix in PASSIVE_EXTENSIONS or parts[-1].casefold() in PASSIVE_NAMES:
+            attachments[logical]=b
+        else:
+            reject(n,logical,'unknown or unsupported attachment type')
+
+    # Directory entries are structural evidence even if they contain no files.
+    # Title-wrapper ancestors are permitted only for the one accepted location.
+    for n,is_dir in nodes.values():
+        if not is_dir or n==wrapper: continue
+        if resource and (n==resource or resource.startswith(n+'/') or n.startswith(resource+'/')):
+            continue
+        logical=n[len(prefix):]
+        if not logical: continue
+        parts=logical.split('/')
+        if path_key(parts[0])=='mod.json':
+            if not any(row['logical_path']==logical or row['logical_path'].startswith(logical+'/')
+                       for row in unsupported):
+                reject(n,logical,'existing mod.json directory conflicts with generated metadata','METADATA_CONFLICT')
+        elif any(control_name(p) for p in parts) and not any(k.startswith(n+'/') for k in files):
+            reject(n,logical,'unsupported empty game or control directory')
+
+    # Check projected canonical paths together with untouched attachment paths.
+    entry_tree([*models.items(), *attachments.items(), ('mod.json', b'')])
+    return ModPackage(root,models,attachments,unsupported,paths,source_dir)
+
+
+def as_package(files):
+    # Retain direct in-process callers using the old logical file dictionary.
+    # CLI and GUI always use intake(), which has the actual source name.
+    return files if isinstance(files,ModPackage) else resolve_package(files.items(),'Mod')
+
 
 def read_7z(path):
     # libarchive stream reader: never extract archive-controlled paths to disk.
@@ -80,7 +219,7 @@ def read_7z(path):
             raw=name(e); require(raw is not None,'invalid UTF-8 path'); n=safe_name(raw.decode('utf-8'))
             t=typ(e); require(t in (stat.S_IFDIR,stat.S_IFREG) and not link(e),'nonregular 7z entry')
             if t==stat.S_IFDIR:
-                require(skip(h)==0,'cannot skip directory'); continue
+                require(skip(h)==0,'cannot skip directory'); yield n,None; continue
             sz=size(e); require(0<=sz<=LIMIT and total+sz<=TOTAL,'7z size limit exceeded'); total+=sz
             out=bytearray(); buf=C.create_string_buffer(65536)
             while True:
@@ -95,35 +234,44 @@ def read_zip(path):
     with zipfile.ZipFile(path) as z:
         infos=z.infolist(); require(len(infos)<=MAX_FILES,'too many archive entries'); total=0
         for i in infos:
-            n=safe_name(i.filename); mode=(i.external_attr>>16)&0xffff
-            require(stat.S_IFMT(mode) in (0,stat.S_IFREG,stat.S_IFDIR),'nonregular ZIP entry')
-            if i.is_dir(): continue
+            n=safe_name(i.orig_filename); mode=(i.external_attr>>16)&0xffff
+            expected=stat.S_IFDIR if i.is_dir() else stat.S_IFREG
+            require(stat.S_IFMT(mode) in (0,expected) and not i.external_attr&0x400,
+                    'nonregular ZIP entry')
+            if i.is_dir():
+                require(i.file_size==0,'nonempty ZIP directory'); yield n,None; continue
             require(i.file_size<=LIMIT and total+i.file_size<=TOTAL,'ZIP size limit exceeded'); total+=i.file_size
             with z.open(i) as f: b=f.read(i.file_size+1)
             require(len(b)==i.file_size,'ZIP size mismatch'); yield n,b
 
+
 def read_folder(path):
+    def walk_error(error): raise error
     total=0; count=0
-    for root,dirs,files in os.walk(path,followlinks=False):
+    for root,dirs,files in os.walk(path,followlinks=False,onerror=walk_error):
         for n in dirs+files:
             count+=1; require(count<=MAX_FILES,'too many folder entries')
-            p=Path(root)/n; require(not p.is_symlink() and not getattr(p,'is_junction',lambda:False)(),'links/junctions not supported')
+            p=Path(root)/n
+            require('\\' not in n and not p.is_symlink() and not getattr(p,'is_junction',lambda:False)(),
+                    'invalid folder name or links/junctions not supported')
+        for n in sorted(dirs):
+            yield (Path(root)/n).relative_to(path).as_posix(),None
         for n in sorted(files):
-            p=Path(root)/n; require(p.is_file(),'nonregular file')
+            p=Path(root)/n; require(p.is_file() and p.stat().st_nlink==1,'nonregular or linked file')
             b=read_limited(p); total+=len(b); require(total<=TOTAL,'folder size limit exceeded')
             yield p.relative_to(path).as_posix(),b
 
+
 def intake(path):
-    p=Path(path); require(not p.is_symlink(),'source link not supported')
-    if p.is_dir(): rows=read_folder(p)
-    elif p.suffix.lower()=='.zip': rows=read_zip(p)
+    p=Path(path); require(not p.is_symlink() and not getattr(p,'is_junction',lambda:False)(),
+                          'source link/junction not supported')
+    if p.is_dir():
+        return resolve_package(read_folder(p),p.resolve().name,p.resolve())
+    if p.suffix.lower()=='.zip': rows=read_zip(p)
     elif p.suffix.lower()=='.7z': rows=read_7z(p)
     else: raise Failure('input must be ZIP, 7z or folder', 'UNSUPPORTED_FORMAT')
-    out={}
-    for n,b in rows:
-        key=normalize(n).lower(); require(key not in out,'duplicate normalized path: '+key); out[key]=b
-    require(out,'empty package')
-    return out
+    return resolve_package(rows,p.stem)
+
 
 def inflate(data, expected, limit=LIMIT):
     require(0<expected<=limit,'invalid decompressed size')
@@ -284,8 +432,21 @@ def stock_file(root, logical):
     return xbc1(data,unc)
 
 def inspect_mod(files):
-    report={'tool':VERSION,'target':'3.0.1','target_build_id':BUILD_ID.hex().upper(),'files':[],'pairs':[]}
-    for n,b in sorted(files.items()): report['files'].append({'path':n,'bytes':len(b),'sha256':digest(b)})
+    package=as_package(files); files=package.models; root=package.mod_root
+    report={'tool':VERSION,'target':'3.0.1','target_build_id':BUILD_ID.hex().upper(),
+            'mod_root':root,'files':[],'pairs':[],'attachments':[],
+            'unsupported':[dict(row) for row in package.unsupported]}
+    by_logical={v:k for k,v in package.paths.items()}
+    for n,b in sorted({**files,**package.attachments}.items()):
+        row={'path':n,'input_path':by_logical[n],'logical_path':n,'output_path':root+'/'+n,
+             'bytes':len(b),'sha256':digest(b)}
+        report['files'].append(row)
+        if n in package.attachments:
+            report['attachments'].append(dict(row,status='PRESERVE_ELIGIBLE',input_sha256=row['sha256']))
+    for row in report['unsupported']:
+        if 'bytes' in row:
+            report['files'].append({k:row[k] for k in ('path','input_path','logical_path','output_path','bytes','sha256')})
+    report['files'].sort(key=lambda row:row['input_path'])
     for n,w in sorted(files.items()):
         if not n.endswith('.wismt'): continue
         model=n[:-6]+'.wimdo'; entry={'wismt':n,'wimdo':model}
@@ -297,9 +458,13 @@ def inspect_mod(files):
         report['pairs'].append(entry)
     paired={p[k] for p in report['pairs'] for k in ('wimdo','wismt')}
     for n in sorted(set(files)-paired):
-        report['pairs'].append({'path':n,'status':'FAILED' if n.endswith('.wimdo') else 'UNSUPPORTED','reason':'missing paired WISMT' if n.endswith('.wimdo') else 'unsupported asset in this alpha','reason_code':'MISSING_PAIR' if n.endswith('.wimdo') else 'UNSUPPORTED_FORMAT'})
-    report['scope']='Model-pair analysis only; neither runtime nor target compatibility verified.'
+        report['pairs'].append({'path':n,'status':'FAILED','reason':'missing paired WISMT','reason_code':'MISSING_PAIR'})
+    if not report['pairs'] and not report['unsupported']:
+        report['unsupported'].append({'status':'UNSUPPORTED','reason':'no supported model pairs',
+                                      'reason_code':'UNSUPPORTED_FORMAT'})
+    report['scope']='Model-pair and attachment analysis only; neither runtime nor target compatibility verified.'
     return report
+
 
 def publish_file(path, build, kind):
     # Each artifact is prepared in its destination directory, then linked once.
@@ -323,12 +488,41 @@ def publish_file(path, build, kind):
         raise Failure(str(e),failed,published=published) from e
 
 
-def write_zip(path, files):
+def write_zip(path, files, root):
+    # files are already the complete expected rooted output manifest.
+    root_name(root)
+    require(root+'/mod.json' in files and all(n.startswith(root+'/') for n in files),
+            'invalid output root or metadata location','ZIP_PUBLICATION_FAILED')
+    nodes,_=entry_tree(files.items())
+    dirs={n+'/' for n,is_dir in nodes.values() if is_dir}
+    expected={**files,**dict.fromkeys(dirs,b'')}
     def build(tmp):
         with zipfile.ZipFile(tmp,'w',compression=zipfile.ZIP_DEFLATED,compresslevel=6) as z:
-            for name,b in sorted(files.items()):
-                i=zipfile.ZipInfo(name,(1980,1,1,0,0,0)); i.compress_type=zipfile.ZIP_DEFLATED; z.writestr(i,b)
-        with zipfile.ZipFile(tmp) as z: require(z.testzip() is None,'output ZIP CRC failure')
+            for name,b in sorted(expected.items()):
+                i=zipfile.ZipInfo(name,(1980,1,1,0,0,0))
+                if name in dirs:
+                    i.create_system=3; i.external_attr=(stat.S_IFDIR|0o755)<<16|0x10
+                i.compress_type=zipfile.ZIP_DEFLATED; z.writestr(i,b)
+        # Independent readback of the actual archive, not the writer's metadata.
+        with zipfile.ZipFile(tmp) as z:
+            infos=z.infolist(); names=[i.filename for i in infos]
+            checked_names=[safe_name(i.orig_filename) for i in infos]
+            require(len(names)==len(expected) and set(names)==set(expected),
+                    'output ZIP entry set mismatch')
+            require(z.testzip() is None,'output ZIP CRC failure')
+            for i,checked in zip(infos,checked_names):
+                require(i.orig_filename==i.filename and
+                        checked==i.filename.rstrip('/') and
+                        i.filename.startswith(root+'/') and
+                        i.is_dir()==(i.filename in dirs),
+                        'invalid output ZIP path/type: '+i.filename)
+                mode=stat.S_IFMT(i.external_attr>>16)
+                require(mode in (0,stat.S_IFDIR if i.is_dir() else stat.S_IFREG),
+                        'nonregular output ZIP entry')
+                data=expected[i.filename]
+                require(i.file_size==len(data),'output ZIP size mismatch: '+i.filename)
+                with z.open(i) as f:
+                    require(f.read(len(data)+1)==data,'output ZIP bytes mismatch: '+i.filename)
     publish_file(path,build,'ZIP')
 
 
@@ -336,8 +530,22 @@ def write_report(path, text):
     publish_file(path,lambda tmp: tmp.write_text(text+'\n',encoding='utf8'),'REPORT')
 
 
+def outside_source(package, destination):
+    if package.source_dir is not None:
+        require(not Path(destination).resolve().is_relative_to(package.source_dir),
+                'destination must be outside the source Mod folder','OUTPUT_CONFLICT')
+
+
 def convert(files, root, main, output, name):
-    version_check(main); report=inspect_mod(files); pairs=report['pairs']; require(pairs,'no supported model pairs','UNSUPPORTED_FORMAT')
+    package=as_package(files); files=package.models; mod_root=package.mod_root
+    outside_source(package,output)
+    version_check(main); report=inspect_mod(package); pairs=report['pairs']
+    if report['unsupported']:
+        # Metadata collision has precedence over other unsupported entries.
+        row=next((p for p in report['unsupported'] if p['reason_code']=='METADATA_CONFLICT'),
+                 report['unsupported'][0])
+        raise Failure(row['reason']+(': '+row['input_path'] if 'input_path' in row else ''),row['reason_code'])
+    require(pairs,'no supported model pairs','UNSUPPORTED_FORMAT')
     require(not any(p['status'] in ('UNSUPPORTED','UNVERIFIED') for p in pairs),'unsupported assets or source format; only NS1 model pairs accepted in this alpha','UNSUPPORTED_FORMAT')
     for p in pairs:
         require(p['status']!='FAILED',p.get('reason','invalid model pair'),p.get('reason_code','FAILED'))
@@ -349,14 +557,25 @@ def convert(files, root, main, output, name):
     for p in pairs:
         w,m=p['wismt'],p['wimdo']; donor=stock_file(root,w[6:]); mm,ww=patch_pair(files[m],files[w],donor)
         out[m]=mm;out[w]=ww;p.update(status='CONVERTED_STATIC',reference_checked=True,stock_sha256=digest(donor),output_wismt_sha256=digest(ww),output_wimdo_sha256=digest(mm))
+    out.update(package.attachments)
     out['mod.json']=json.dumps({'name':name,'game':'3.0.1','version':VERSION,'description':'Offline model shader migration; in-game verification required.'},ensure_ascii=False,indent=2).encode('utf-8')
     report['scope']='Static conversion completed; in-game validation is required.'
-    try: write_zip(output,out)
+    rooted={mod_root+'/'+n:b for n,b in out.items()}
+
+    def mark_preserved():
+        # Only after verified ZIP publication (including post-link cleanup failure).
+        for a in report['attachments']:
+            a.update(status='PRESERVED_UNCHANGED',output_sha256=digest(rooted[a['output_path']]))
+
+    try: write_zip(output,rooted,mod_root)
     except Failure as e:
-        if e.published: e.result=report
+        if e.published:
+            mark_preserved(); e.result=report
         raise
+    mark_preserved()
     report['publication_state']='PUBLISHED'
     return report
+
 
 def main(argv=None):
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--version',action='version',version=VERSION);sp=p.add_subparsers(dest='command',required=True)
@@ -373,6 +592,7 @@ def main(argv=None):
             require(target.parent.is_dir(),'report parent directory missing','REPORT_PUBLICATION_FAILED')
             if args.command=='convert': require(target.resolve()!=Path(args.output).resolve(),'output and report must differ','OUTPUT_CONFLICT')
         files=intake(args.input)
+        if args.report: outside_source(files,args.report)
         stage='ANALYZE' if args.command=='analyze' else 'CONVERT'
         r=inspect_mod(files) if args.command=='analyze' else convert(files,args.stock_romfs,args.main,args.output,args.name)
         publication_state=r.get('publication_state',publication_state)
@@ -383,7 +603,7 @@ def main(argv=None):
             write_report(args.report,text)
             report_state='PUBLISHED'
         stage='STDOUT'
-        print(text); return 1 if any(x['status'] in ('FAILED','UNSUPPORTED') for x in r['pairs']) else 0
+        print(text); return 1 if any(x['status'] in ('FAILED','UNSUPPORTED') for x in r['pairs']+r['unsupported']) else 0
     except (Failure,OSError,ValueError,RuntimeError,struct.error,zlib.error,zipfile.BadZipFile,zipfile.LargeZipFile) as e:
         if isinstance(e,Failure) and e.published:
             if stage=='CONVERT': publication_state='PUBLISHED'; r=e.result
