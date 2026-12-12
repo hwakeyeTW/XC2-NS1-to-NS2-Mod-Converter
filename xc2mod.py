@@ -11,10 +11,17 @@ LIMIT = 256 * 1024**2
 TOTAL = 512 * 1024**2
 STREAM0_LIMIT = 64 * 1024**2
 MAX_FILES = 2048
-class Failure(ValueError): pass
+class Failure(ValueError):
+    def __init__(self, message, code='FAILED', *, published=False):
+        self.code = code
+        self.published = published
+        self.result = None
+        suffix = '; artifact already published' if published else ''
+        super().__init__((code + ': ' if code != 'FAILED' else '') + message + suffix)
 
-def require(ok, message):
-    if not ok: raise Failure(message)
+
+def require(ok, message, code='FAILED'):
+    if not ok: raise Failure(message, code)
 
 def digest(data): return hashlib.sha256(data).hexdigest()
 def u32(b, o):
@@ -111,7 +118,7 @@ def intake(path):
     if p.is_dir(): rows=read_folder(p)
     elif p.suffix.lower()=='.zip': rows=read_zip(p)
     elif p.suffix.lower()=='.7z': rows=read_7z(p)
-    else: raise Failure('input must be ZIP, 7z or folder')
+    else: raise Failure('input must be ZIP, 7z or folder', 'UNSUPPORTED_FORMAT')
     out={}
     for n,b in rows:
         key=normalize(n).lower(); require(key not in out,'duplicate normalized path: '+key); out[key]=b
@@ -170,11 +177,11 @@ def shader_names(chunk, count):
 
 def patch_pair(model, mod, stock):
     a,b=parse_drsm(mod),parse_drsm(stock)
-    require(a['flags']&0x30==0 and b['flags']&0x30==0x30,'expected NS1 input and NS2 stock flags')
+    require(a['flags']&0x30==0 and b['flags']&0x30==0x30,'expected NS1 input and NS2 stock flags','UNSUPPORTED_FORMAT')
     mo=mx_offset(model,a,mod)
-    require(a['shader_count']==b['shader_count'],'different shader counts: this alpha does not remap slots')
+    require(a['shader_count']==b['shader_count'],'different shader counts: this alpha does not remap slots','UNSUPPORTED_FORMAT')
     an=shader_names(a['chunk'],a['shader_count']); bn=shader_names(b['chunk'],b['shader_count'])
-    require(all(x and x<=y for x,y in zip(an,bn)),'shader interfaces do not match index by index')
+    require(all(x and x<=y for x,y in zip(an,bn)),'shader interfaces do not match index by index','UNSUPPORTED_FORMAT')
     p=a['spch_off']; old=a['spch_size']; new=b['spch_size']; slot=align(new,4096) if old%4096==0 else new
     old_end=p+old; delta=slot-old
     raw=a['raw'][:p]+b['chunk']+bytes(slot-new)+a['raw'][old_end:]
@@ -258,12 +265,14 @@ def stock_file(root, logical):
     require(p.resolve().is_relative_to(root),'stock path escapes RomFS')
     if p.is_file(): return read_limited(p)
     arh,ard=root/'bf2.arh',root/'bf2.ard'
-    if not arh.is_file() or not ard.is_file(): raise Failure('MISSING_REFERENCE: '+logical)
+    if not arh.is_file() or not ard.is_file(): raise Failure(logical, 'MISSING_REFERENCE')
     require(arh.resolve().is_relative_to(root) and ard.resolve().is_relative_to(root),'archive path escapes RomFS')
     matches=arh_matches(read_limited(arh),logical)
-    require(len(matches)==1,'MISSING_REFERENCE or ambiguous exact archive path: '+logical)
+    require(matches, logical, 'MISSING_REFERENCE')
+    require(len(matches)==1, 'ambiguous exact archive path: '+logical, 'AMBIGUOUS_REFERENCE')
     _,off,comp,unc,flags,_=matches[0]
-    require(flags in (0,2) and 0<comp<=LIMIT,'unsupported archive record')
+    require(flags in (0,2),'unsupported archive record','UNSUPPORTED_FORMAT')
+    require(0<comp<=LIMIT,'invalid archive record size')
     count=comp+(48 if flags==2 else 0)
     require(count<=LIMIT and off+count<=ard.stat().st_size,'archive record outside bf2.ard')
     with ard.open('rb') as f:
@@ -281,58 +290,112 @@ def inspect_mod(files):
         if not n.endswith('.wismt'): continue
         model=n[:-6]+'.wimdo'; entry={'wismt':n,'wimdo':model}
         try:
-            d=parse_drsm(w); require(model in files,'missing paired WIMDO'); mx_offset(files[model],d,w)
+            d=parse_drsm(w); require(model in files,'missing paired WIMDO','MISSING_PAIR'); mx_offset(files[model],d,w)
             entry.update({k:d[k] for k in ('flags','entry_count','stream_count','shader_count','stream0_comp','stream0_unc','spch_size')})
-            entry.update({'header_match':True,'status':'MISSING_REFERENCE' if not d['flags']&0x30 else 'UNVERIFIED','source_format':'NS1' if not d['flags']&0x30 else 'NS2-like'})
-        except (Failure,struct.error,zlib.error) as e: entry.update(status='FAILED',reason=str(e))
+            entry.update({'header_match':True,'status':'MISSING_REFERENCE' if not d['flags']&0x30 else 'UNVERIFIED','source_format':'NS1' if not d['flags']&0x30 else 'NS2-like', 'reference_checked':False})
+        except (Failure,struct.error,zlib.error) as e: entry.update(status='FAILED',reason=str(e),reason_code=getattr(e,'code','FAILED'))
         report['pairs'].append(entry)
     paired={p[k] for p in report['pairs'] for k in ('wimdo','wismt')}
     for n in sorted(set(files)-paired):
-        report['pairs'].append({'path':n,'status':'FAILED' if n.endswith('.wimdo') else 'UNSUPPORTED','reason':'missing paired WISMT' if n.endswith('.wimdo') else 'unsupported asset in this alpha'})
+        report['pairs'].append({'path':n,'status':'FAILED' if n.endswith('.wimdo') else 'UNSUPPORTED','reason':'missing paired WISMT' if n.endswith('.wimdo') else 'unsupported asset in this alpha','reason_code':'MISSING_PAIR' if n.endswith('.wimdo') else 'UNSUPPORTED_FORMAT'})
     report['scope']='Model-pair analysis only; neither runtime nor target compatibility verified.'
     return report
 
+def publish_file(path, build, kind):
+    # Each artifact is prepared in its destination directory, then linked once.
+    # A published flag belongs to this invocation, never to a pre-existing file.
+    p=Path(path); published=False
+    conflict='OUTPUT_CONFLICT' if kind=='ZIP' else 'REPORT_CONFLICT'
+    failed=kind+'_PUBLICATION_FAILED'
+    try:
+        require(not (p.exists() or p.is_symlink()),kind+' destination already exists',conflict)
+        require(p.parent.is_dir(),kind+' parent must exist',failed)
+        with tempfile.TemporaryDirectory(dir=p.parent) as td:
+            tmp=Path(td)/'artifact'
+            build(tmp)
+            try: os.link(tmp,p)
+            except FileExistsError as e: raise Failure(kind+' destination already exists',conflict) from e
+            published=True
+    except Failure as e:
+        if e.code in (conflict,failed) and not published: raise
+        raise Failure(str(e),failed,published=published) from e
+    except (OSError,ValueError,RuntimeError,struct.error,zlib.error,zipfile.BadZipFile,zipfile.LargeZipFile) as e:
+        raise Failure(str(e),failed,published=published) from e
+
+
 def write_zip(path, files):
-    p=Path(path); require(not p.exists(),'output already exists'); require(p.parent.is_dir(),'output parent must exist')
-    # Publish only once all entries have converted and validated. Never replace an existing file.
-    with tempfile.TemporaryDirectory(dir=p.parent) as td:
-        tmp=Path(td)/'result.zip'
+    def build(tmp):
         with zipfile.ZipFile(tmp,'w',compression=zipfile.ZIP_DEFLATED,compresslevel=6) as z:
             for name,b in sorted(files.items()):
                 i=zipfile.ZipInfo(name,(1980,1,1,0,0,0)); i.compress_type=zipfile.ZIP_DEFLATED; z.writestr(i,b)
         with zipfile.ZipFile(tmp) as z: require(z.testzip() is None,'output ZIP CRC failure')
-        # hard link is atomic and fails if the destination already exists; same volume.
-        os.link(tmp,p)
+    publish_file(path,build,'ZIP')
+
+
+def write_report(path, text):
+    publish_file(path,lambda tmp: tmp.write_text(text+'\n',encoding='utf8'),'REPORT')
+
 
 def convert(files, root, main, output, name):
-    version_check(main); report=inspect_mod(files); pairs=report['pairs']; require(pairs,'no supported model pairs')
-    require(all('wimdo' in p and 'wismt' in p for p in pairs),'unsupported or incomplete extra files; only model pairs accepted in this alpha')
+    version_check(main); report=inspect_mod(files); pairs=report['pairs']; require(pairs,'no supported model pairs','UNSUPPORTED_FORMAT')
+    require(not any(p['status'] in ('UNSUPPORTED','UNVERIFIED') for p in pairs),'unsupported assets or source format; only NS1 model pairs accepted in this alpha','UNSUPPORTED_FORMAT')
+    for p in pairs:
+        require(p['status']!='FAILED',p.get('reason','invalid model pair'),p.get('reason_code','FAILED'))
+    require(all('wimdo' in p and 'wismt' in p for p in pairs),'incomplete model pair','MISSING_PAIR')
     allowed={p[k] for p in pairs for k in ('wismt','wimdo')}
-    require(allowed==set(files),'unsupported extra files; only model pairs accepted in this alpha')
-    require(all(p['status']=='MISSING_REFERENCE' and p['wismt'].startswith('romfs/') for p in pairs),'not all pairs are valid NS1 RomFS assets')
+    require(allowed==set(files),'unsupported extra files; only model pairs accepted in this alpha','UNSUPPORTED_FORMAT')
+    require(all(p['status']=='MISSING_REFERENCE' and p['wismt'].startswith('romfs/') for p in pairs),'not all pairs are valid NS1 RomFS assets','UNSUPPORTED_FORMAT')
     out={}
     for p in pairs:
         w,m=p['wismt'],p['wimdo']; donor=stock_file(root,w[6:]); mm,ww=patch_pair(files[m],files[w],donor)
-        out[m]=mm;out[w]=ww;p.update(status='CONVERTED_STATIC',stock_sha256=digest(donor),output_wismt_sha256=digest(ww),output_wimdo_sha256=digest(mm))
+        out[m]=mm;out[w]=ww;p.update(status='CONVERTED_STATIC',reference_checked=True,stock_sha256=digest(donor),output_wismt_sha256=digest(ww),output_wimdo_sha256=digest(mm))
     out['mod.json']=json.dumps({'name':name,'game':'3.0.1','version':VERSION,'description':'Offline model shader migration; in-game verification required.'},ensure_ascii=False,indent=2).encode('utf-8')
     report['scope']='Static conversion completed; in-game validation is required.'
-    write_zip(output,out); return report
+    try: write_zip(output,out)
+    except Failure as e:
+        if e.published: e.result=report
+        raise
+    report['publication_state']='PUBLISHED'
+    return report
 
 def main(argv=None):
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--version',action='version',version=VERSION);sp=p.add_subparsers(dest='command',required=True)
     a=sp.add_parser('analyze');a.add_argument('input');a.add_argument('--report')
     a=sp.add_parser('convert');a.add_argument('input');a.add_argument('--stock-romfs',required=True);a.add_argument('--main',required=True);a.add_argument('--output',required=True);a.add_argument('--name',default='XC2 Model Mod');a.add_argument('--report')
     args=p.parse_args(argv)
+    publication_state='NOT_PUBLISHED' if args.command=='convert' else 'NOT_REQUESTED'
+    report_state='NOT_PUBLISHED' if args.report else 'NOT_REQUESTED'
+    r=None; stage='INPUT'
     try:
         if args.report:
-            require(not Path(args.report).exists() and Path(args.report).parent.is_dir(),'report exists or parent directory missing')
-            if args.command=='convert': require(Path(args.report).resolve()!=Path(args.output).resolve(),'output and report must differ')
+            target=Path(args.report)
+            require(not (target.exists() or target.is_symlink()),'report exists','REPORT_CONFLICT')
+            require(target.parent.is_dir(),'report parent directory missing','REPORT_PUBLICATION_FAILED')
+            if args.command=='convert': require(target.resolve()!=Path(args.output).resolve(),'output and report must differ','OUTPUT_CONFLICT')
         files=intake(args.input)
+        stage='ANALYZE' if args.command=='analyze' else 'CONVERT'
         r=inspect_mod(files) if args.command=='analyze' else convert(files,args.stock_romfs,args.main,args.output,args.name)
+        publication_state=r.get('publication_state',publication_state)
+        r.update(publication_state=publication_state,report_state='PUBLISHED' if args.report else report_state)
         text=json.dumps(r,indent=2,ensure_ascii=False)
         if args.report:
-            with open(args.report,'x',encoding='utf8') as f:f.write(text+'\n')
+            stage='REPORT'
+            write_report(args.report,text)
+            report_state='PUBLISHED'
+        stage='STDOUT'
         print(text); return 1 if any(x['status'] in ('FAILED','UNSUPPORTED') for x in r['pairs']) else 0
-    except (Failure,OSError,ValueError,RuntimeError,struct.error,zlib.error,zipfile.BadZipFile) as e:
-        print(json.dumps({'status':'FAILED','reason':str(e)},ensure_ascii=False),file=sys.stderr);return 2
+    except (Failure,OSError,ValueError,RuntimeError,struct.error,zlib.error,zipfile.BadZipFile,zipfile.LargeZipFile) as e:
+        if isinstance(e,Failure) and e.published:
+            if stage=='CONVERT': publication_state='PUBLISHED'; r=e.result
+            elif stage=='REPORT': report_state='PUBLISHED'
+        code=getattr(e,'code','UNSUPPORTED_FORMAT' if isinstance(e,NotImplementedError) else stage+'_FAILED')
+        result={'status':'FAILED','reason':str(e),'reason_code':code,'publication_state':publication_state,'report_state':report_state}
+        if r is not None:
+            r.update(publication_state=publication_state,report_state=report_state)
+            result['result']=r
+        if args.command=='convert' and publication_state=='PUBLISHED':
+            result['output']=args.output
+            result['recovery']='ZIP already published; retain it and do not overwrite it. Recover the report from result or use a new destination.'
+        if args.report: result['report_path']=args.report
+        print(json.dumps(result,ensure_ascii=False),file=sys.stderr);return 2
 if __name__=='__main__': raise SystemExit(main())
