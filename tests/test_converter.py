@@ -9,6 +9,9 @@ LOGICAL='model/bl/test.wismt'
 MODEL='romfs/model/bl/test.wimdo'
 STREAM='romfs/'+LOGICAL
 
+def rooted_entries(root):
+    return {root+'/'+n for n in ('','romfs/','romfs/model/','romfs/model/bl/',MODEL,STREAM,'mod.json')}
+
 def spch(names, padding=0):
     # Two independent synthetic programs; no game data.
     base=0x50; programs=[b'SLCT\x00'+n+b'\x00'+b'x'*padding for n in names]
@@ -65,7 +68,7 @@ class TestConverter(unittest.TestCase):
     def test_zip_duplicate(self):
         with tempfile.TemporaryDirectory() as t:
             p=Path(t)/'x.zip'
-            with zipfile.ZipFile(p,'w') as z:z.writestr('A/romfs/foo',b'x');z.writestr('B/romfs/FOO',b'y')
+            with zipfile.ZipFile(p,'w') as z:z.writestr('A/romfs/foo',b'x');z.writestr('A/romfs/FOO',b'y')
             self.assertRaisesRegex(x.Failure,'duplicate',x.intake,p)
     def test_zip_symlink(self):
         with tempfile.TemporaryDirectory() as t:
@@ -73,7 +76,7 @@ class TestConverter(unittest.TestCase):
             with zipfile.ZipFile(p,'w') as z:z.writestr(i,'/tmp/a')
             self.assertRaisesRegex(x.Failure,'nonregular',x.intake,p)
     def test_unsupported(self):
-        r=x.inspect_mod({'romfs/common.bdat':b'not game data'});self.assertEqual(r['pairs'][0]['status'],'UNSUPPORTED')
+        r=x.inspect_mod({'romfs/common.bdat':b'not game data'});self.assertEqual(r['unsupported'][0]['status'],'UNSUPPORTED');self.assertEqual(r['pairs'],[])
     def test_missing_pair(self): self.assertEqual(x.inspect_mod({STREAM:self.mod})['pairs'][0]['status'],'FAILED')
     def test_missing_wismt(self): self.assertEqual(x.inspect_mod({MODEL:self.model})['pairs'][0]['status'],'FAILED')
     def test_archived_raw(self):
@@ -89,7 +92,7 @@ class TestConverter(unittest.TestCase):
             p=Path(t);nso=bytearray(96);nso[:4]=b'NSO0';nso[64:64+len(x.BUILD_ID)]=x.BUILD_ID;(p/'main').write_bytes(nso)
             make_arh(p,self.stock,2);o=p/'result.zip';r=x.convert({MODEL:self.model,STREAM:self.mod},p,p/'main',o,'Synthetic')
             self.assertEqual(r['pairs'][0]['status'],'CONVERTED_STATIC')
-            with zipfile.ZipFile(o) as z:self.assertEqual(json.loads(z.read('mod.json'))['game'],'3.0.1');self.assertEqual(set(z.namelist()),{MODEL,STREAM,'mod.json'})
+            with zipfile.ZipFile(o) as z:self.assertEqual(json.loads(z.read('Mod/mod.json'))['game'],'3.0.1');self.assertEqual(set(z.namelist()),rooted_entries('Mod'))
             before=o.read_bytes();self.assertRaises(x.Failure,x.convert,{MODEL:self.model,STREAM:self.mod},p,p/'main',o,'Synthetic');self.assertEqual(o.read_bytes(),before)
     def test_no_partial_on_missing_reference(self):
         with tempfile.TemporaryDirectory() as t:
@@ -124,7 +127,7 @@ class TestPublication(unittest.TestCase):
 
     def check_zip(self):
         with zipfile.ZipFile(self.output) as z:
-            self.assertIsNone(z.testzip()); self.assertEqual(set(z.namelist()),{MODEL,STREAM,'mod.json'})
+            self.assertIsNone(z.testzip()); self.assertEqual(set(z.namelist()),rooted_entries('source'))
 
     def test_cli_success(self):
         rc,r=self.cli(); self.assertEqual(rc,0); self.check_zip(); self.assertEqual(r,json.loads(self.report.read_text(encoding='utf8')))
@@ -211,7 +214,7 @@ class TestPublication(unittest.TestCase):
                 self.assertEqual(rc,2); self.assertEqual(out.getvalue(),'')
                 self.assertFalse(report.exists()); self.assertEqual(output.read_bytes(),original[self.output])
                 with zipfile.ZipFile(output) as z:
-                    self.assertIsNone(z.testzip()); self.assertEqual(set(z.namelist()),{MODEL,STREAM,'mod.json'})
+                    self.assertIsNone(z.testzip()); self.assertEqual(set(z.namelist()),rooted_entries('source'))
                 r=json.loads(wire.decode(encoding))
                 self.assertEqual(r,{'status':'FAILED','reason':'REPORT_PUBLICATION_FAILED: '+str(failure),
                     'reason_code':'REPORT_PUBLICATION_FAILED','publication_state':'PUBLISHED','report_state':'NOT_PUBLISHED',

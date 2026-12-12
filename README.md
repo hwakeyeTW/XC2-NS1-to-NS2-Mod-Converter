@@ -9,20 +9,28 @@
 ### 已實作
 
 - ZIP、資料夾及有本機 libarchive 時的 7z 讀取；不依照壓縮檔指定的路徑解包至磁碟。
-- Atmosphere/romfs 多層目錄正規化，禁止相對逃逸、重複路徑、非一般檔案、大小超限等輸入。
+- ZIP/7z/folder 共用單一 Mod 根判定及明確 Title wrapper 正規化；禁止相對逃逸、歧義、Windows 等價及檔案／目錄衝突、非一般檔案、大小超限等輸入。
 - DRSM/XBC1/HCPS 與 DMXM Stream Header 分析、SHA-256 記錄。
 - NS2 3.0.1 exefs/main 的 NSO0 Magic 與文件所列 20-byte Build ID 核對（不是完整遊戲資料真實性驗證）。
 - 依完全相同的邏輯路徑自本機 RomFS loose files 或 bf2.arh/bf2.ard 取得 stock WISMT；拒絕不唯一的路徑。
 - 保守的 Shader 移植：相同 SPCH slot 數量、每一 slot 均有可辨識名稱、NS1 名稱集合為 NS2 同索引名稱集合的子集。
 - 重建 XBC1、更新 DRSM stream flags／entry／stream offsets、同步 WIMDO header、重新解壓驗證，保留非 Shader stream tail。
-- 產生含 mod.json 與 romfs 的平面 ZIP（alpha.1 現行格式）；全部配對成功才發布，拒絕覆寫已有輸出。報告使用 CONVERTED_STATIC，不等於已實測可用。
+- XC2-019：有限被動附件原樣保留，輸出唯一具名 Mod 根（含 mod.json、romfs、附件及必要目錄 entries），逐項重讀路徑、CRC 與 bytes 後才 no-replace 發布。報告使用 CONVERTED_STATIC，不等於已實測可用。
 - CLI 與單件操作的 Tkinter GUI 原型。
 
 ### 尚未實作／驗證
 
 不同 Shader slot 數量、重排序 Shader slot、複雜命名重映射、ARC/SAR1、單一模型沒有配對 WISMT 的遷移、BDAT、ExeFS、金手指、其他資源類型、批次 GUI、Windows 打包成 EXE 均不支援。現階段不做猜測或複製不相容資源。若某個項目不能確認，整包不轉換。
 
-**已知封裝限制：** alpha.1 會拒絕包含預覽圖片或說明文件等額外資源的套件，輸出未保留具名 Mod 根目錄。後續 [XC2-019 / #7](https://github.com/hwakeyeTW/XC2-NS1-to-NS2-Mod-Converter/issues/7) 將修正附件原樣保留、路徑大小寫與單一具名 Mod 根目錄；目前仍未實作。v0.1.0 只承諾經驗證的一般非性化角色外觀、服裝及必要相依資源，ARC/SAR1 視需求納入，其他資源格式延後。
+**封裝契約（XC2-019 開發候選）：** 只承諾經驗證的一般非性化角色外觀、服裝及必要相依資源。ARC/SAR1 視需求納入，其他資源格式延後。既有作者 mod.json、未知附件或遊戲載入區域一律明確拒絕；未實作 metadata 合併。
+
+## 附件與 Mod 根目錄
+
+- 明確一層具名 wrapper 保留原名；平面 ZIP/7z 使用來源 basename 去除最後一層副檔名，直接資料夾使用 basename。外層包住唯一具名內層時採內層名。只接受 romfs、atmosphere/contents/0100E95004038000/romfs、contents/0100E95004038000/romfs、0100E95004038000/romfs 的明確結構，可位於一層具名 Mod 之下。拒絕多根、錯誤 Title ID、多餘 wrapper、根外資料及不安全名稱。
+- 遊戲與控制區域之外，PNG/JPG/JPEG/WebP/GIF/BMP、TXT/MD/PDF、無副檔名 README/LICENSE/NOTICE/COPYING/CHANGELOG 可原樣保留，含空檔；保留相對邏輯根的大小寫、Unicode、空白及子目錄，完全不執行或渲染。未知、可執行、腳本、巢狀封包及 romfs、exefs、cheats、exefs_patches、.ard、opts 等區域的未支援資源不視為附件。
+- 至少一組完整 NS1 模型配對且所有項目通過才轉換。既有根層 mod.json（包括大小寫／目錄碰撞）停止並回報 METADATA_CONFLICT。--name 僅設定新 metadata 顯示名稱，與根名及 --output 無關。來源資料夾不得作為輸出或報告目的地。
+- 例如 Example.zip 包含 Example/romfs/...、Example/Preview.PNG、Example/docs/說明.txt，輸出 ZIP 含 Example/、Example/mod.json、Example/romfs/...、Example/Preview.PNG、Example/docs/說明.txt 及所有必要父目錄 entries；不再產生平面 ZIP。空目錄、容器時間戳及壓縮方法不保留。報告為外部 JSON。
+- 報告 mod_root 及 files 的 input_path、logical_path、output_path 分別描述原 entry、邏輯路徑、規劃輸出路徑（分析不代表實際發布）；pairs 只記模型，attachments、unsupported 分列。分析附件使用 PRESERVE_ELIGIBLE；ZIP 完整重讀並發布後才標記 PRESERVED_UNCHANGED，附 input_sha256/output_sha256 及 bytes。原樣複製不代表遊戲資源相容性。
 
 同索引的名稱比對是保守的靜態啟發式檢查，不能證明 Shader 語義完全相同；程式無法確認使用者提供的 main 與 RomFS 是否取自同一份 Dump，應由使用者確保。ARH raw/XBC1 分支具合成測試證據；Owner 已回報真實轉換成功，但沒有提供使用分支與詳細環境，故不宣稱所有真實 archive 分支已通過。GUI 僅具原型及語法檢查，尚無獨立視窗驗收紀錄。
 
@@ -64,6 +72,8 @@ GUI：Windows 執行 `start_gui.cmd` 或 `py -3 gui.py`。Linux 執行 `python3 
 | MISSING_REFERENCE | 來源為有效 NS1 配對，但未完成目標比對 |
 | UNVERIFIED | 看似 NS2 flags，未判定版本相容性 |
 | CONVERTED_STATIC | 已完成 Shader 移植和輸出結構驗證，尚未遊戲內驗收 |
+| PRESERVE_ELIGIBLE | 已識別有限被動附件，尚未發布 |
+| PRESERVED_UNCHANGED | 已發布 ZIP 中的附件路徑及 bytes 重讀一致 |
 | UNSUPPORTED | 第一版不支援此類資源 |
 | FAILED | 配對、解析、版本、路徑或轉換驗證失敗 |
 
@@ -77,6 +87,7 @@ CLI exit code：0 = 指令完成（分析的 MISSING_REFERENCE 不表示已轉�
 | AMBIGUOUS_REFERENCE | 目標 archive 存在多個相符路徑，拒絕猜測 |
 | MISSING_PAIR | 缺少配對資源 |
 | UNSUPPORTED_FORMAT | 尚未支援的資源、來源格式或 Shader 配對 |
+| INVALID_MOD_ROOT / METADATA_CONFLICT | 無法明確決定安全的唯一 Mod 根或既有 metadata 衝突 |
 | OUTPUT_CONFLICT / REPORT_CONFLICT | 目的檔已存在或發布競爭，不覆寫 |
 | ZIP_PUBLICATION_FAILED / REPORT_PUBLICATION_FAILED | ZIP／JSON 準備、驗證、發布或暫存清理錯誤 |
 
