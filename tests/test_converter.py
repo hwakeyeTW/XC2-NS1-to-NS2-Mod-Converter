@@ -147,7 +147,14 @@ class TestPublication(unittest.TestCase):
 
     def test_missing_archive_match(self):
         self.stock_path.unlink(); make_arh(self.root,self.stock,0)
-        with mock.patch.object(x,'arh_matches',return_value=[]): self.check_failure('MISSING_REFERENCE')
+        # Real exact-path miss in an otherwise valid archive, not an obsolete facade mock.
+        p=self.root/'bf2.arh'; data=bytearray(p.read_bytes()); so,ss=struct.unpack_from('<II',data,12)
+        key=struct.unpack_from('<I',data,36)[0]^0x0c0cacac^0xffffffff
+        strings=bytearray(x.xor4(data[so:so+ss],key)); strings[2]=ord('x')
+        data[so:so+ss]=x.xor4(strings,key); p.write_bytes(data)
+        self.assertEqual(x.arh_matches(data,LOGICAL),[])
+        self.assertEqual(len(x.arh_matches(data,'mxdel/bl/test.wismt')),1)
+        self.check_failure('MISSING_REFERENCE')
         self.assertFalse(self.output.exists()); self.assertFalse(self.report.exists())
 
     def test_ambiguous_reference(self):
@@ -334,7 +341,11 @@ assert 'gui' not in sys.modules and 'tkinter' not in sys.modules
             with redirect_stdout(out),redirect_stderr(err): rc=x.main(args)
             self.assertEqual(rc,0); self.assertEqual(err.getvalue(),'')
             result=json.loads(out.getvalue()); self.assertEqual(result,json.loads(report.read_text(encoding='utf8')))
-            canonical=json.dumps(result,ensure_ascii=True,sort_keys=True,separators=(',',':')).encode('ascii')
+            # XC2-007 authorizes exactly one new donor provenance field.
+            projection=dict(result,pairs=[dict(pair) for pair in result['pairs']])
+            self.assertEqual(len(projection['pairs']),1)
+            self.assertEqual(projection['pairs'][0].pop('stock_source_type'),'LOOSE')
+            canonical=json.dumps(projection,ensure_ascii=True,sort_keys=True,separators=(',',':')).encode('ascii')
             self.assertEqual(sha(canonical),'9509e5b2d6c6413cd132b39d7cdf2de0824d20f561d52b1f22230124d5048ccb')
             self.assertEqual((result['publication_state'],result['report_state']),('PUBLISHED','PUBLISHED'))
             with zipfile.ZipFile(output) as z:
