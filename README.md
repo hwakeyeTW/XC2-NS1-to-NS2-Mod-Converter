@@ -28,7 +28,7 @@
 
 ## 安裝（完全離線）
 
-Python 3.12+。目前在 Linux Python 3.13.5 驗證，Windows 尚未實測。ZIP 與資料夾不需第三方 Python 套件。GUI 需要 Python 的 Tkinter。7z 需要系統已安裝的 libarchive 動態函式庫（Linux 常見）；Windows 可先使用本機 7-Zip 手動解包，再指定解包後的資料夾，或自行提供相容 libarchive DLL 路徑：`XC2_LIBARCHIVE`。不會自動下載任何依賴。
+Python 3.12+。合成回歸 CI 涵蓋 Linux／Windows 的 Python 3.12/3.13；本機 GUI、實際遊戲內及 Portable 驗收另行進行。ZIP 與資料夾不需第三方 Python 套件。GUI 需要 Python 的 Tkinter。7z 需要系統已安裝的 libarchive 動態函式庫（Linux 常見）；Windows 可先使用本機 7-Zip 手動解包，再指定解包後的資料夾，或自行提供相容 libarchive DLL 路徑：`XC2_LIBARCHIVE`。不會自動下載任何依賴。
 
 在解壓本工具後的目錄執行：
 
@@ -53,7 +53,7 @@ py -3 xc2mod.py analyze "D:\Mods\Example" --report "D:\Mods\analysis.json"
 py -3 xc2mod.py convert "D:\Mods\ModelMod.zip" --stock-romfs "D:\XC2\dump\base\romfs" --main "D:\XC2\dump\base\exefs\main" --output "D:\Mods\ModelMod-NS2.zip" --report "D:\Mods\ModelMod-NS2.json" --name "Model Mod"
 ```
 
-Linux 將 `py -3` 換成 `python3`。輸出與報告的父目錄應存在；不覆寫現有檔案。ZIP 原子發布使用同磁碟區 hard link，因此輸出位置需為支援 hard link 的本機檔案系統（例如 NTFS/ext4），不建議 FAT/exFAT。
+Linux 將 `py -3` 換成 `python3`。輸出與報告的父目錄應存在；不覆寫現有檔案。ZIP 與 JSON 報告各自在其目的目錄準備完整暫存檔，再以同磁碟區 hard link 進行 no-replace 發布。兩個目的位置都需要支援 hard link 的本機檔案系統（例如 NTFS/ext4）；FAT/exFAT 等不支援時明確回報發布失敗。兩份檔案不是同一個跨檔案原子交易。
 
 GUI：Windows 執行 `start_gui.cmd` 或 `py -3 gui.py`。Linux 執行 `python3 gui.py`。選擇來源、stock RomFS、main 和新輸出 ZIP，再按 Analyze 或 Convert。GUI 未在有視窗的環境測試。
 
@@ -67,7 +67,22 @@ GUI：Windows 執行 `start_gui.cmd` 或 `py -3 gui.py`。Linux 執行 `python3 
 | UNSUPPORTED | 第一版不支援此類資源 |
 | FAILED | 配對、解析、版本、路徑或轉換驗證失敗 |
 
-CLI exit code：0 = 指令完成（分析的 MISSING_REFERENCE 不表示已轉換）；1 = 分析含失敗/未支援項目；2 = 輸入、轉換或發布錯誤。失敗不發布部分轉換的 ZIP。若 ZIP 已成功發布但另外指定的報告寫入因 I/O 錯誤失敗，ZIP 仍可能存在，請檢查 stderr。
+CLI exit code：0 = 指令完成（分析的 MISSING_REFERENCE 不表示已轉換）；1 = 分析含失敗/未支援項目；2 = 輸入、轉換或發布錯誤。既有命令列參數與 RC 不變。分析中的 MISSING_REFERENCE 保留原語意，reference_checked=false 表示尚未查找目標；實際找不到參照的轉換錯誤則由 stderr reason_code=MISSING_REFERENCE 識別。
+
+### 錯誤分類與發布狀態
+
+| reason_code | 含義 |
+|---|---|
+| MISSING_REFERENCE | 找不到完全相符的原版參照 |
+| AMBIGUOUS_REFERENCE | 目標 archive 存在多個相符路徑，拒絕猜測 |
+| MISSING_PAIR | 缺少配對資源 |
+| UNSUPPORTED_FORMAT | 尚未支援的資源、來源格式或 Shader 配對 |
+| OUTPUT_CONFLICT / REPORT_CONFLICT | 目的檔已存在或發布競爭，不覆寫 |
+| ZIP_PUBLICATION_FAILED / REPORT_PUBLICATION_FAILED | ZIP／JSON 準備、驗證、發布或暫存清理錯誤 |
+
+其他未細分錯誤以 FAILED 或階段錯誤碼回報，reason 保留具體原因。成功報告與 RC=2 stderr 增加 publication_state（ZIP）及 report_state（JSON）。各值為 NOT_REQUESTED、NOT_PUBLISHED、PUBLISHED，描述本次執行是否要求或成功發布，不代表同名檔案一定不存在。
+
+若 ZIP 已發布而報告失敗，RC 仍為 2，但 publication_state=PUBLISHED、report_state=NOT_PUBLISHED，stderr 包含 output、recovery 及已計算的 result。請保留已通過靜態驗證的 ZIP，可從 result 保存報告到新檔；不要刪除或覆寫成品後盲目重試。若暫存清理在發布後失敗，對應發布狀態仍為 PUBLISHED。報告與 ZIP 都先完成準備再發布，不公開寫入一半的目的檔案；若目的檔競爭則保留其他寫入者的內容。CONVERTED_STATIC 仍不代表遊戲內驗收。
 
 將成功產生的 ZIP 匯入 Recomp 的 Mods 頁面，檢查路徑警告並單獨啟用，確認畫面／材質等正常、退出後檢查 Mods 載入紀錄。原始資源請保留備份。
 

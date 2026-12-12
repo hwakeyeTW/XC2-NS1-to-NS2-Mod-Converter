@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-import io, json, os, struct, tempfile, unittest, zipfile, zlib
+import errno, io, json, os, struct, tempfile, unittest, zipfile, zlib
 from pathlib import Path
+from contextlib import redirect_stdout, redirect_stderr
+from unittest import mock
 import xc2mod as x
 
 LOGICAL='model/bl/test.wismt'
@@ -93,4 +95,156 @@ class TestConverter(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             p=Path(t);nso=bytearray(96);nso[:4]=b'NSO0';nso[64:64+len(x.BUILD_ID)]=x.BUILD_ID;(p/'main').write_bytes(nso);out=p/'result.zip'
             self.assertRaisesRegex(x.Failure,'MISSING_REFERENCE',x.convert,{MODEL:self.model,STREAM:self.mod},p,p/'main',out,'Synthetic');self.assertFalse(out.exists())
+class TestPublication(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
+        self.root=Path(self.tmp.name); self.source=self.root/'source.zip'
+        self.output=self.root/'output.zip'; self.report=self.root/'report.json'; self.main=self.root/'main'
+        model,mod=make_pair(15,[b'gColor vTex1 s0',b'U_Material s1'])
+        self.files={MODEL:model,STREAM:mod}
+        _,self.stock=make_pair(63,[b'gColor vTex1 s0 gMotion',b'U_Material s1 gMotion'],80)
+        self.write_source(); self.stock_path=self.root/LOGICAL; self.stock_path.parent.mkdir(parents=True); self.stock_path.write_bytes(self.stock)
+        nso=bytearray(96); nso[:4]=b'NSO0'; nso[64:64+len(x.BUILD_ID)]=x.BUILD_ID; self.main.write_bytes(nso)
+
+    def write_source(self):
+        with zipfile.ZipFile(self.source,'w') as z:
+            for n,b in self.files.items(): z.writestr(n,b)
+
+    def cli(self, args=None):
+        if args is None:
+            args=['convert',str(self.source),'--stock-romfs',str(self.root),'--main',str(self.main),'--output',str(self.output),'--report',str(self.report)]
+        out,err=io.StringIO(),io.StringIO()
+        with redirect_stdout(out),redirect_stderr(err): rc=x.main(args)
+        return rc,json.loads(err.getvalue() if rc==2 else out.getvalue())
+
+    def check_failure(self,code,published='NOT_PUBLISHED',report='NOT_PUBLISHED'):
+        rc,result=self.cli(); self.assertEqual(rc,2); self.assertEqual(result['reason_code'],code)
+        self.assertEqual(result['publication_state'],published); self.assertEqual(result['report_state'],report)
+        return result
+
+    def check_zip(self):
+        with zipfile.ZipFile(self.output) as z:
+            self.assertIsNone(z.testzip()); self.assertEqual(set(z.namelist()),{MODEL,STREAM,'mod.json'})
+
+    def test_cli_success(self):
+        rc,r=self.cli(); self.assertEqual(rc,0); self.check_zip(); self.assertEqual(r,json.loads(self.report.read_text(encoding='utf8')))
+        self.assertEqual((r['publication_state'],r['report_state']),('PUBLISHED','PUBLISHED')); self.assertTrue(r['pairs'][0]['reference_checked'])
+
+    def test_cli_without_report(self):
+        rc,r=self.cli(['convert',str(self.source),'--stock-romfs',str(self.root),'--main',str(self.main),'--output',str(self.output)])
+        self.assertEqual(rc,0); self.assertEqual((r['publication_state'],r['report_state']),('PUBLISHED','NOT_REQUESTED')); self.check_zip(); self.assertFalse(self.report.exists())
+
+    def test_analyze_rc_and_reference(self):
+        rc,r=self.cli(['analyze',str(self.source)]); self.assertEqual(rc,0); self.assertEqual(r['publication_state'],'NOT_REQUESTED'); self.assertEqual(r['pairs'][0]['status'],'MISSING_REFERENCE'); self.assertFalse(r['pairs'][0]['reference_checked'])
+        self.files['romfs/unsupported.bdat']=b'synthetic'; self.write_source()
+        rc,r=self.cli(['analyze',str(self.source),'--report',str(self.report)]); self.assertEqual(rc,1); self.assertEqual(r['report_state'],'PUBLISHED'); self.assertEqual(r,json.loads(self.report.read_text(encoding='utf8')))
+
+    def test_missing_reference(self):
+        self.stock_path.unlink(); self.check_failure('MISSING_REFERENCE'); self.assertFalse(self.output.exists()); self.assertFalse(self.report.exists())
+
+    def test_missing_archive_match(self):
+        self.stock_path.unlink(); make_arh(self.root,self.stock,0)
+        with mock.patch.object(x,'arh_matches',return_value=[]): self.check_failure('MISSING_REFERENCE')
+        self.assertFalse(self.output.exists()); self.assertFalse(self.report.exists())
+
+    def test_ambiguous_reference(self):
+        self.stock_path.unlink(); make_arh(self.root,self.stock,0)
+        p=self.root/'bf2.arh'; data=bytearray(p.read_bytes()); to,ts=struct.unpack_from('<II',data,20)
+        key=struct.unpack_from('<I',data,36)[0]^0x0c0cacac
+        trie=bytearray(x.xor4(data[to:to+ts],key)); struct.pack_into('<ii',trie,8*ord('M'),1,-1); data[to:to+ts]=x.xor4(trie,key); p.write_bytes(data)
+        self.assertEqual(len(x.arh_matches(data,LOGICAL)),2)
+        self.check_failure('AMBIGUOUS_REFERENCE'); self.assertFalse(self.output.exists()); self.assertFalse(self.report.exists())
+
+    def test_unsupported_asset(self):
+        self.files['romfs/unsupported.bdat']=b'synthetic'; self.write_source(); self.check_failure('UNSUPPORTED_FORMAT'); self.assertFalse(self.output.exists()); self.assertFalse(self.report.exists())
+
+    def test_unsupported_shader_count(self):
+        _,stock=make_pair(63,[b'gColor']); self.stock_path.write_bytes(stock); self.check_failure('UNSUPPORTED_FORMAT'); self.assertFalse(self.output.exists())
+
+    def test_missing_pair(self):
+        del self.files[MODEL]; self.write_source(); self.check_failure('MISSING_PAIR'); self.assertFalse(self.output.exists())
+
+    def test_output_conflict(self):
+        self.output.write_bytes(b'existing'); self.check_failure('OUTPUT_CONFLICT'); self.assertEqual(self.output.read_bytes(),b'existing'); self.assertFalse(self.report.exists())
+
+    def test_report_conflict_preflight(self):
+        self.report.write_bytes(b'existing'); self.check_failure('REPORT_CONFLICT'); self.assertEqual(self.report.read_bytes(),b'existing'); self.assertFalse(self.output.exists())
+
+    def test_zip_compression_failure(self):
+        with mock.patch.object(x.zipfile.ZipFile,'writestr',side_effect=zlib.error('synthetic compression failure')): self.check_failure('ZIP_PUBLICATION_FAILED')
+        self.assertFalse(self.output.exists()); self.assertFalse(self.report.exists())
+
+    def test_zip_crc_failure(self):
+        with mock.patch.object(x.zipfile.ZipFile,'testzip',return_value='bad entry'): self.check_failure('ZIP_PUBLICATION_FAILED')
+        self.assertFalse(self.output.exists()); self.assertFalse(self.report.exists())
+
+    def test_zip_link_failure(self):
+        with mock.patch.object(x.os,'link',side_effect=OSError('synthetic link failure')): self.check_failure('ZIP_PUBLICATION_FAILED')
+        self.assertFalse(self.output.exists()); self.assertFalse(self.report.exists())
+
+    def test_partial_report_write_failure(self):
+        def fail(path,*args,**kwargs):
+            path.write_bytes(b'partial'); raise OSError('synthetic report write failure')
+        with mock.patch.object(Path,'write_text',fail): r=self.check_failure('REPORT_PUBLICATION_FAILED','PUBLISHED')
+        self.check_zip(); self.assertFalse(self.report.exists()); self.assertIn('recovery',r); self.assertEqual(r['output'],str(self.output)); self.assertEqual(r['result']['report_state'],'NOT_PUBLISHED'); self.assertEqual(r['result']['pairs'][0]['status'],'CONVERTED_STATIC')
+        self.assertEqual(set(p.name for p in self.root.iterdir()),{'source.zip','output.zip','main','model'})
+
+    def test_unicode_recovery_json_stderr_encodings(self):
+        # The successful invocation provides the complete expected result and ZIP.
+        rc,expected=self.cli(); self.assertEqual(rc,0)
+        original={p:p.read_bytes() for p in (self.source,self.stock_path,self.main,self.output,self.report)}
+        expected['report_state']='NOT_PUBLISHED'
+        link=os.link
+        for encoding,errors in (('cp950','backslashreplace'),('ascii','strict'),('utf-8','strict')):
+            with self.subTest(encoding=encoding,errors=errors):
+                output=self.root/f'output-{encoding}-\u6e2c\u8a66\U0001f680.zip'
+                report=self.root/f'report-{encoding}-\u5831\u544a\U0001f680.json'
+                failure=OSError(errno.EOPNOTSUPP,'synthetic report link failure',str(report))
+                def fail_report(src,dst):
+                    if Path(dst)==report: raise failure
+                    return link(src,dst)
+                args=['convert',str(self.source),'--stock-romfs',str(self.root),'--main',str(self.main),'--output',str(output),'--report',str(report)]
+                out=io.StringIO(); raw=io.BytesIO()
+                with io.TextIOWrapper(raw,encoding=encoding,errors=errors) as err:
+                    with mock.patch.object(x.os,'link',fail_report),redirect_stdout(out),redirect_stderr(err): rc=x.main(args)
+                    err.flush(); wire=raw.getvalue()
+                self.assertEqual(rc,2); self.assertEqual(out.getvalue(),'')
+                self.assertFalse(report.exists()); self.assertEqual(output.read_bytes(),original[self.output])
+                with zipfile.ZipFile(output) as z:
+                    self.assertIsNone(z.testzip()); self.assertEqual(set(z.namelist()),{MODEL,STREAM,'mod.json'})
+                r=json.loads(wire.decode(encoding))
+                self.assertEqual(r,{'status':'FAILED','reason':'REPORT_PUBLICATION_FAILED: '+str(failure),
+                    'reason_code':'REPORT_PUBLICATION_FAILED','publication_state':'PUBLISHED','report_state':'NOT_PUBLISHED',
+                    'output':str(output),'report_path':str(report),'result':expected,
+                    'recovery':'ZIP already published; retain it and do not overwrite it. Recover the report from result or use a new destination.'})
+                for p,content in original.items(): self.assertEqual(p.read_bytes(),content)
+
+    def test_output_race(self):
+        link=os.link
+        def race(src,dst):
+            if Path(dst)==self.output: self.output.write_bytes(b'other writer'); raise FileExistsError('race')
+            return link(src,dst)
+        with mock.patch.object(x.os,'link',race): self.check_failure('OUTPUT_CONFLICT')
+        self.assertEqual(self.output.read_bytes(),b'other writer'); self.assertFalse(self.report.exists())
+
+    def test_report_race(self):
+        link=os.link
+        def race(src,dst):
+            if Path(dst)==self.report: self.report.write_bytes(b'other writer'); raise FileExistsError('race')
+            return link(src,dst)
+        with mock.patch.object(x.os,'link',race): self.check_failure('REPORT_CONFLICT','PUBLISHED')
+        self.check_zip(); self.assertEqual(self.report.read_bytes(),b'other writer')
+
+    def test_cleanup_after_zip_publish(self):
+        original=tempfile.TemporaryDirectory
+        class FailingCleanup(original):
+            def __exit__(self,*args):
+                super().__exit__(*args); raise OSError('synthetic cleanup failure')
+        with mock.patch.object(x.tempfile,'TemporaryDirectory',FailingCleanup): r=self.check_failure('ZIP_PUBLICATION_FAILED','PUBLISHED')
+        self.check_zip(); self.assertFalse(self.report.exists()); self.assertEqual(r['result']['publication_state'],'PUBLISHED')
+
+    def test_same_destination(self):
+        rc,r=self.cli(['convert',str(self.source),'--stock-romfs',str(self.root),'--main',str(self.main),'--output',str(self.output),'--report',str(self.output)])
+        self.assertEqual(rc,2); self.assertEqual(r['reason_code'],'OUTPUT_CONFLICT'); self.assertFalse(self.output.exists())
+
 if __name__=='__main__':unittest.main()
