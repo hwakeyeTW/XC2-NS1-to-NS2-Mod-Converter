@@ -157,9 +157,12 @@ class TestAttachments(unittest.TestCase):
         for a in analysis['attachments']:
             self.assertEqual(a['status'],'PRESERVE_ELIGIBLE'); self.assertNotIn('output_sha256',a)
         # Attachments must not trigger any additional stock lookup.
-        with mock.patch.object(x,'stock_file',wraps=x.stock_file) as lookup:
+        with mock.patch.object(x.catalog.ReferenceContext,'lookup',autospec=True,
+                               side_effect=x.catalog.ReferenceContext.lookup) as lookup:
             rc,report=self.cli(source)
-            lookup.assert_called_once_with(str(self.stock),LOGICAL)
+            lookup.assert_called_once()
+            self.assertIsInstance(lookup.call_args.args[0],x.catalog.ReferenceContext)
+            self.assertEqual(lookup.call_args.args[1:],(LOGICAL,))
         self.assertEqual(rc,0); self.assertEqual(report['report_state'],'PUBLISHED')
         self.assertEqual(report,json.loads(self.report.read_text(encoding='utf8')))
         self.check_output(root,report)
