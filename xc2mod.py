@@ -60,6 +60,13 @@ def safe_name(n):
                 for p in parts), f'unsafe archive path: {n!r}')
     require(all(p.split('.')[0].rstrip(' ').upper() not in DEVICES for p in parts),
             'reserved Windows name')
+    # A portable component must fit both Windows UTF-16 and UTF-8 byte limits.
+    # Check the actual spelling (including any suffix), never the collision key.
+    for p in parts:
+        units=len(p.encode('utf-16-le'))//2; size=len(p.encode('utf-8'))
+        require(units<=255 and size<=255,
+                f'path component {p!r}: UTF-16 {units} code units, UTF-8 {size} bytes; maximum 255 each',
+                'PATH_COMPONENT_TOO_LONG')
     return '/'.join(parts)
 
 
@@ -145,7 +152,7 @@ def resolve_package(rows, fallback, source_dir=None):
         logical=n[len(prefix):]
         in_romfs=resource is not None and n.startswith(resource+'/')
         if in_romfs:
-            logical='romfs/'+n[len(resource)+1:].lower()
+            logical=safe_name('romfs/'+n[len(resource)+1:].lower())
         parts=logical.split('/')
         suffix=PurePosixPath(logical).suffix.lower()
         paths[n]=logical
@@ -499,12 +506,13 @@ def write_zip(path, files, root):
         # Independent readback of the actual archive, not the writer's metadata.
         with zipfile.ZipFile(tmp) as z:
             infos=z.infolist(); names=[i.filename for i in infos]
+            checked_names=[safe_name(i.orig_filename) for i in infos]
             require(len(names)==len(expected) and set(names)==set(expected),
                     'output ZIP entry set mismatch')
             require(z.testzip() is None,'output ZIP CRC failure')
-            for i in infos:
+            for i,checked in zip(infos,checked_names):
                 require(i.orig_filename==i.filename and
-                        safe_name(i.filename)==i.filename.rstrip('/') and
+                        checked==i.filename.rstrip('/') and
                         i.filename.startswith(root+'/') and
                         i.is_dir()==(i.filename in dirs),
                         'invalid output ZIP path/type: '+i.filename)

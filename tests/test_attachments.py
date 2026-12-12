@@ -347,4 +347,168 @@ class TestAttachments(unittest.TestCase):
         self.check_output('Inner Mod',r['result'])
 
 
+    def test_component_length_encoding_boundaries(self):
+        # The independent expected counts include the suffix, not separators.
+        cases=[('a'*251+'.txt',255,255),('a'*252+'.txt',256,256),
+               ('\u4e00'*83+'aa.txt',89,255),('\u4e00'*83+'aaa.txt',90,256),
+               ('\U0001f680'*62+'abc.txt',131,255),('\U0001f680'*62+'abcd.txt',132,256),
+               ('\U0001f680'*125+'a.txt',255,505),('\U0001f680'*125+'ab.txt',256,506)]
+        for name,units,size in cases:
+            with self.subTest(units=units,size=size):
+                self.assertEqual(sum(1+(ord(c)>0xffff) for c in name),units)
+                self.assertEqual(len(name.encode('utf8')),size)
+                if units<=255 and size<=255:
+                    self.assertEqual(x.safe_name('docs/'+name),'docs/'+name)
+                else:
+                    with self.assertRaises(x.Failure) as caught: x.safe_name('docs/'+name)
+                    self.assertEqual(caught.exception.code,'PATH_COMPONENT_TOO_LONG')
+                    self.assertIn(repr(name),str(caught.exception))
+                    self.assertIn(f'UTF-16 {units} code units',str(caught.exception))
+                    self.assertIn(f'UTF-8 {size} bytes',str(caught.exception))
+
+    def check_component_boundary_output(self,source,root,extra,extract=False):
+        rc,a=self.cli(source,analyze=True,report=False)
+        self.assertEqual(rc,0); self.assertEqual(a['mod_root'],root)
+        self.assertFalse(self.output.exists()); self.assertFalse(self.report.exists())
+        self.assertEqual({v['logical_path'] for v in a['attachments']},set(ATTACHMENTS)|set(extra))
+        self.assertTrue(all(v['status']=='PRESERVE_ELIGIBLE' for v in a['attachments']))
+        rc,r=self.cli(source); self.assertEqual(rc,0)
+        self.assertEqual((r['publication_state'],r['report_state']),('PUBLISHED','PUBLISHED'))
+        self.assertEqual(r,json.loads(self.report.read_text(encoding='utf8')))
+        self.assertEqual(r['mod_root'],root); self.assertEqual(r['unsupported'],[])
+        self.assertEqual(r['pairs'][0]['status'],'CONVERTED_STATIC')
+        expected={root+'/'+n:b for n,b in {**ATTACHMENTS,**extra,MODEL:self.mm,STREAM:self.ww}.items()}
+        dirs={root+'/'}
+        for name in expected:
+            parts=name.split('/')
+            dirs.update('/'.join(parts[:i])+'/' for i in range(1,len(parts)))
+        metadata=root+'/mod.json'
+        with zipfile.ZipFile(self.output) as z:
+            names=z.namelist(); self.assertEqual(len(names),len(set(names)))
+            self.assertEqual(set(names),set(expected)|dirs|{metadata}); self.assertIsNone(z.testzip())
+            for n in dirs: self.assertTrue(z.getinfo(n).is_dir()); self.assertEqual(z.read(n),b'')
+            for n,b in expected.items(): self.assertEqual(z.read(n),b)
+            self.assertEqual(json.loads(z.read(metadata)),{'name':'Display Name','game':'3.0.1',
+                'version':x.VERSION,'description':'Offline model shader migration; in-game verification required.'})
+            if extract:
+                target=self.root/'Extracted'; z.extractall(target)
+                for n,b in expected.items(): self.assertEqual((target/n).read_bytes(),b)
+                self.assertTrue((target/metadata).is_file())
+        for v in r['attachments']:
+            n=v['logical_path']; b={**ATTACHMENTS,**extra}[n]
+            self.assertEqual(v['status'],'PRESERVED_UNCHANGED'); self.assertEqual(v['output_path'],root+'/'+n)
+            self.assertEqual(v['bytes'],len(b)); self.assertEqual(v['input_sha256'],hashlib.sha256(b).hexdigest())
+            self.assertEqual(v['output_sha256'],v['input_sha256'])
+        self.assertEqual({v['logical_path'] for v in r['attachments']},set(ATTACHMENTS)|set(extra))
+        return self.output.read_bytes()
+
+    def test_component_length_valid_zip(self):
+        root='R'*255; parent='P'*255; unicode_parent='\u4e00'*85
+        extra={'a'*251+'.txt':b'\x00\xff',parent+'/Empty.txt':b'',
+               unicode_parent+'/\u8aaa.txt':b'\xef\xbb\xbf',
+               '\u4e00'*83+'aa.txt':b'bmp', '\U0001f680'*62+'abc.txt':b'non-bmp'}
+        rows=self.rows(root)+[(root+'/'+n,b) for n,b in extra.items()]+[(root+'/'+parent,None)]
+        p=self.archive(rows); before=p.read_bytes()
+        # Do not require a particular Windows long-path configuration for this ZIP test.
+        self.check_component_boundary_output(p,root,extra,extract=os.name=='posix')
+        self.assertEqual(p.read_bytes(),before)
+
+    def assert_component_length_rejected(self,source,name,existing_output=False):
+        # Exercise both CLI modes with an actual non-UTF-8 diagnostic stream.
+        for mode in ('analyze','convert'):
+            args=[mode,str(source),'--report',str(self.report)]
+            if mode=='convert':
+                args+=['--stock-romfs',str(self.stock),'--main',str(self.main),'--output',str(self.output)]
+            out=io.StringIO(); raw=io.BytesIO()
+            with io.TextIOWrapper(raw,encoding='ascii',errors='strict') as err:
+                with redirect_stdout(out),redirect_stderr(err): rc=x.main(args)
+                err.flush(); wire=raw.getvalue()
+            self.assertEqual(rc,2); self.assertEqual(out.getvalue(),'')
+            r=json.loads(wire.decode('ascii'))
+            self.assertEqual(r['reason_code'],'PATH_COMPONENT_TOO_LONG'); self.assertIn(repr(name),r['reason'])
+            self.assertEqual(r['publication_state'],'NOT_REQUESTED' if mode=='analyze' else 'NOT_PUBLISHED')
+            self.assertEqual(r['report_state'],'NOT_PUBLISHED'); self.assertFalse(self.report.exists())
+            if existing_output: self.assertEqual(self.output.read_bytes(),b'prior output')
+            else: self.assertFalse(self.output.exists())
+
+    def test_component_length_reject_zip_entries(self):
+        filename='a'*252+'.txt'; root='R'*256; parent='P'*256
+        bmp='\u4e00'*83+'aaa.txt'; supplementary='\U0001f680'*62+'abcd.txt'
+        cases=[(self.rows()+[(filename,b'x')],filename), (self.rows(root),root),
+               (self.rows()+[(parent+'/README',b'x')],parent),
+               (self.rows()+[(parent,None)],parent),
+               (self.rows()+[(bmp,b'x')],bmp), (self.rows()+[(supplementary,b'x')],supplementary)]
+        for i,(rows,name) in enumerate(cases):
+            with self.subTest(case=i):
+                p=self.archive(rows,f'length{i}.zip'); before=p.read_bytes()
+                self.assert_component_length_rejected(p,name)
+                self.output.write_bytes(b'prior output')
+                try: self.assert_component_length_rejected(p,name,existing_output=True)
+                finally: self.output.unlink()
+                self.assertEqual(p.read_bytes(),before)
+
+    def test_component_length_derived_root_and_canonical(self):
+        # Archive basename/stem and canonical paths are exercised without requiring
+        # the host filesystem to create an unrepresentable name.
+        self.assertEqual(x.resolve_package(self.rows(),'R'*255).mod_root,'R'*255)
+        with self.assertRaises(x.Failure) as caught: x.resolve_package(self.rows(),'R'*256)
+        self.assertEqual(caught.exception.code,'PATH_COMPONENT_TOO_LONG')
+        good='\u0130'*83; bad='\u0130'*84
+        canonical='i\u0307'*83
+        self.assertEqual(len((canonical+'.wismt').encode('utf8')),255)
+        p=x.resolve_package([('romfs/'+good+'.wimdo',self.model),('romfs/'+good+'.wismt',self.stream)],'Mod')
+        self.assertEqual(set(p.models),{'romfs/'+canonical+'.wimdo','romfs/'+canonical+'.wismt'})
+        # Original component is within both limits; lower() expands it past 255 UTF-8 bytes.
+        original=bad+'.wismt'; expanded='i\u0307'*84+'.wismt'
+        self.assertEqual(len(original.encode('utf8')),174); self.assertEqual(len(expanded.encode('utf8')),258)
+        source=self.archive([('romfs/'+original,self.stream)])
+        self.assert_component_length_rejected(source,expanded)
+
+    def test_component_length_folder_shared_validation(self):
+        good='a'*251+'.txt'; bad='a'*252+'.txt'
+        if os.name=='posix':
+            p=self.folder(self.rows()+[(good,b'boundary')],'Folder')
+            a=self.archive(self.rows()+[(good,b'boundary')],'Folder.zip')
+            before=(p/good).read_bytes()
+            actual=self.check_component_boundary_output(p,'Folder',{good:b'boundary'})
+            self.output.unlink(); self.report.unlink()
+            self.assertEqual(actual,self.check_component_boundary_output(a,'Folder',{good:b'boundary'}))
+            self.assertEqual((p/good).read_bytes(),before)
+            self.output.unlink(); self.report.unlink()
+        # An overlong file cannot be created on the usual host FS. Inject reader
+        # rows at the shared parser boundary, not the validation itself.
+        p=self.folder(self.rows(),'SyntheticFolder')
+        with mock.patch.object(x,'read_folder',side_effect=lambda _:iter(self.rows()+[(bad,b'x')])):
+            self.assert_component_length_rejected(p,bad)
+
+    def test_component_length_final_manifest_and_readback(self):
+        bad='a'*252+'.txt'; root='Mod'; self.output.write_bytes(b'prior output')
+        with self.assertRaises(x.Failure) as caught:
+            x.write_zip(self.output,{root+'/mod.json':b'{}',root+'/'+bad:b'x'},root)
+        self.assertEqual(caught.exception.code,'PATH_COMPONENT_TOO_LONG')
+        self.assertEqual(self.output.read_bytes(),b'prior output'); self.output.unlink()
+        # Fault-inject an actual overlong member into the temporary ZIP only.
+        # CRC is valid; readback must reject the actual name and never publish.
+        source=self.archive(self.rows()); before=source.read_bytes()
+        writestr=zipfile.ZipFile.writestr
+        def tamper(z,info,b,*args,**kwargs):
+            if info.filename.endswith('/Preview.PNG'):
+                info.filename=info.filename.rsplit('/',1)[0]+'/'+bad
+                info.orig_filename=info.filename
+            return writestr(z,info,b,*args,**kwargs)
+        with mock.patch.object(zipfile.ZipFile,'writestr',tamper):
+            r=self.assert_rejected(source,'ZIP_PUBLICATION_FAILED')
+        self.assertIn('PATH_COMPONENT_TOO_LONG',r['reason']); self.assertIn(repr(bad),r['reason'])
+        self.assertEqual(source.read_bytes(),before)
+
+    def test_component_length_real_7z(self):
+        good='\u4e00'*83+'aa.txt'; bad='a'*252+'.txt'
+        rows=self.rows('Inner Mod')+[('Inner Mod/'+good,b'boundary')]
+        p=self.root/'Outer.7z'; write_7z(p,rows); before=p.read_bytes()
+        self.check_component_boundary_output(p,'Inner Mod',{good:b'boundary'})
+        self.assertEqual(p.read_bytes(),before); self.output.unlink(); self.report.unlink()
+        q=self.root/'TooLong.7z'; write_7z(q,self.rows()+[(bad,b'x')]); before=q.read_bytes()
+        self.assert_component_length_rejected(q,bad); self.assertEqual(q.read_bytes(),before)
+
+
 if __name__=='__main__': unittest.main()
