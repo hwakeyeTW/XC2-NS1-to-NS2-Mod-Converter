@@ -56,12 +56,14 @@ def acquire(work):
     # Only files actually reachable from libarchive are redistributed.
     todo=['libarchive-13.dll']
     used={}
+    missing=set()
     while todo:
         name=todo.pop()
         if name in used:
             continue
         if name not in pool:
-            raise RuntimeError('unlocked native dependency: '+name)
+            missing.add(name)
+            continue
         data,package=pool[name]
         out=private/name
         out.write_bytes(data)
@@ -76,6 +78,8 @@ def acquire(work):
             if dep not in SYSTEM and not dep.startswith(('api-ms-win-','ext-ms-win-')):
                 todo.append(dep)
         used[name]={'package':package['name'],'sha256':digest(out),'imports':dependencies}
+    if missing:
+        raise RuntimeError('unlocked native dependencies: '+', '.join(sorted(missing)))
     for name in sorted({v['package'] for v in used.values()}):
         texts=package_licenses[name]
         if name=='lz4':

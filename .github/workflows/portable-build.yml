@@ -57,32 +57,6 @@ jobs:
           python -m pip install --only-binary=:all: --require-hashes -r packaging/requirements-win64.txt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m pip check
-      - name: Inspect candidate zlib package metadata (read-only engineering probe)
-        shell: pwsh
-        run: |
-          @'
-          import hashlib, io, tarfile, urllib.request
-          base='https://repo.msys2.org/mingw/mingw64/'
-          with urllib.request.urlopen(base+'mingw64.db',timeout=60) as r:
-              db=r.read()
-          name='mingw-w64-x86_64-zlib'
-          version='1.4-3'
-          with tarfile.open(fileobj=io.BytesIO(db),mode='r:*') as a:
-              entries=[m for m in a if m.isfile() and m.name==name+'-'+version+'/desc']
-              if len(entries)!=1:
-                  raise RuntimeError('expected exact repository package version absent')
-              lines=a.extractfile(entries[0]).read().decode('utf-8').splitlines()
-          fields={line.strip('%'):lines[i+1] for i,line in enumerate(lines[:-1]) if line.startswith('%') and line.endswith('%')}
-          assert fields['NAME']==name and fields['VERSION']==version
-          with urllib.request.urlopen(base+fields['FILENAME'],timeout=60) as r:
-              package=r.read()
-          actual=hashlib.sha256(package).hexdigest()
-          assert actual==fields['SHA256SUM']
-          print('ZLIB_CANDIDATE',fields['FILENAME'],actual)
-          with tarfile.open(fileobj=io.BytesIO(package),mode='r:zst') as a:
-              print('ZLIB_DLLS',sorted(m.name for m in a if m.isfile() and m.name.lower().endswith('.dll')))
-          '@ | python -
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Acquire and verify private archive runtime
         run: python packaging/prepare_runtime.py build/portable-deps
       - name: Source focused and full regression with private library
