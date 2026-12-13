@@ -73,7 +73,7 @@ GUI：Windows 執行 `start_gui.cmd` 或 `py -3 gui.py`，Linux 執行 `python3 
 - 「批次」頁可加入多個 ZIP／7z、逐個加入資料夾，以「上移／下移」調整明確順序，或移除／清空。選擇既存且合法的輸出目錄，再開始批次。沒有遞迴搜尋、自動改名或平行轉換；7z 仍需要上述 libarchive。
 - 共用 XC2-014 Batch API：顯示目前項目、完成／失敗／未執行數、原 reason_code、完整 JSON 摘要及重根／復原資訊。工作中鎖定兩頁的輸入與開始按鈕。「安全取消」只在下一件開始前生效，當前件完整處理 ZIP／報告後才停止；未執行項目為 NOT_RUN，已發布成品保留。忙碌關窗須確認並等待 worker 完成；單件工作不強制中止。最後一件已完成則不虛報取消。
 - 批次結束後可指定新 JSON 檔名（預設建議 batch-summary.json），手動匯出完整摘要到該批次原輸出目錄。若已存在、Windows 等價名稱衝突、輸出目錄身分已變或來源／stock／dump 安全檢查失敗，拒絕匯出；摘要仍可在 GUI 查看。保留原每件 ZIP／JSON，不自動另存摘要。
-- 設定僅於本機記住最近選擇／使用的兩個目標路徑，UTF-8 JSON 欄位為 stock、main。Windows：`%LOCALAPPDATA%/XC2-Mod-Converter/settings.json`（無 LOCALAPPDATA 時使用使用者家目錄 AppData/Local）；其他平台：`$XDG_CONFIG_HOME/XC2-Mod-Converter/settings.json` 或 `~/.config/XC2-Mod-Converter/settings.json`。不保存來源佇列、報告或資產、不連網；設定損毀／不可寫或與受保護路徑衝突時提示並允許繼續。請勿提交本機設定。
+- 設定僅於本機記住最近選擇／使用的兩個目標路徑，UTF-8 JSON 欄位為 stock、main。Windows：`%LOCALAPPDATA%/XC2-Mod-Converter/settings.json`（無 LOCALAPPDATA 時使用使用者家目錄 AppData/Local）；其他平台：`$XDG_CONFIG_HOME/XC2-Mod-Converter/settings.json` 或 `~/.config/XC2-Mod-Converter/settings.json`。不保存來源佇列、報告或資產、不連網；設定損毀／不可寫或與受保護路徑衝突時提示並允許繼續；不覆蓋既存非設定格式的檔案。若要恢復記憶功能，可由使用者先移開損毀設定檔。請勿提交本機設定。
 - headless／CI 可驗證狀態、取消邊界和合成資料轉換；實際 Windows 操作、直接 7z 及遊戲內效果需另行驗收。
 
 ## 批次轉換（XC2-014）

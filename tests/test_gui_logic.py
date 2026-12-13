@@ -87,7 +87,10 @@ class TestGuiLogic(unittest.TestCase):
                 p.write_bytes(data)
                 with self.assertRaises(ValueError):
                     gui.load_settings(p)
+                with self.assertRaises(ValueError):
+                    gui.save_settings(p,'s','m')
                 self.assertEqual(p.read_bytes(),data)
+            p.unlink()  # synthetic corrupt fixture only; GUI never deletes it
             parent = root/'not-directory'
             parent.write_bytes(b'unchanged')
             with self.assertRaises((OSError,ValueError)):
@@ -101,6 +104,26 @@ class TestGuiLogic(unittest.TestCase):
                     gui.save_settings(p,'new stock','new main')
             self.assertEqual(p.read_bytes(),before)
             self.assertEqual(set(root.iterdir()),{p,parent})
+
+    def test_settings_never_replaces_existing_summary_or_late_file(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td)
+            p=root/'settings.json'
+            previous=b'{"total":1,"items":[],"rc":0}'
+            p.write_bytes(previous)
+            with self.assertRaises(ValueError):
+                gui.save_settings(p,'stock','main')
+            self.assertEqual(p.read_bytes(),previous)
+            p.unlink()
+            real=os.link
+            def late(src,dst,*args,**kw):
+                p.write_bytes(previous)
+                return real(src,dst,*args,**kw)
+            with mock.patch.object(gui.os,'link',side_effect=late):
+                with self.assertRaises(FileExistsError):
+                    gui.save_settings(p,'stock','main')
+            self.assertEqual(p.read_bytes(),previous)
+            self.assertEqual(list(root.iterdir()),[p])
 
     def test_settings_refuses_source_stock_dump_output(self):
         with tempfile.TemporaryDirectory() as td:

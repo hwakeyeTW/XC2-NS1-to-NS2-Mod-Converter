@@ -217,10 +217,14 @@ def save_settings(path, stock, main, protected=()):
     def check():
         if path.is_symlink():
             raise ValueError('設定檔不可為連結。')
+        stamp = None
         if path.exists():
             s = path.lstat()
             if not stat.S_ISREG(s.st_mode) or s.st_nlink != 1:
                 raise ValueError('設定檔不是獨立的一般檔案。')
+            # A prior export or an unrelated/corrupt file is not ours to replace.
+            load_settings(path)
+            stamp = (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
         locations = []
         for value in (stock, main, *protected):
             if value:
@@ -237,17 +241,27 @@ def save_settings(path, stock, main, protected=()):
                 root = xc2mod.path_key(location.as_posix())
                 if key == root or key.startswith(root.rstrip('/') + '/'):
                     raise ValueError('本機設定與來源、目標參照或輸出路徑衝突。')
+        return stamp
 
-    check()
+    original = check()
+
+    def unchanged():
+        if check() != original:
+            raise ValueError('本機設定檔已變更，請重新操作。')
+
     path.parent.mkdir(parents=True, exist_ok=True)
-    check()
+    unchanged()
     fd, name = tempfile.mkstemp(dir=path.parent, prefix='.settings-', suffix='.tmp')
     tmp = Path(name)
     try:
         with os.fdopen(fd, 'w', encoding='utf-8', newline='\n') as f:
             f.write(data)
-        check()
-        os.replace(tmp, path)
+        unchanged()
+        if original is None:
+            # Do not overwrite a file created after the initial check.
+            os.link(tmp, path)
+        else:
+            os.replace(tmp, path)
     finally:
         if tmp.exists():
             tmp.unlink()
@@ -271,9 +285,10 @@ def launch():
     worker, sources = Worker(), SourceQueue()
     last_batch = None
     locked = []
-    config = settings_path()
+    config = None
     warning = tk.StringVar()
     try:
+        config = settings_path()
         remembered = load_settings(config)
     except (OSError, ValueError, RuntimeError) as error:
         remembered = {'stock': '', 'main': ''}
@@ -287,7 +302,8 @@ def launch():
 
     def remember():
         try:
-            save_settings(config, refs['stock'].get().strip(), refs['main'].get().strip(),
+            path = settings_path() if config is None else config
+            save_settings(path, refs['stock'].get().strip(), refs['main'].get().strip(),
                           (*sources.paths, single_values['source'].get().strip(),
                            single_values['output'].get().strip(), batch_dir.get().strip()))
             warning.set('')
