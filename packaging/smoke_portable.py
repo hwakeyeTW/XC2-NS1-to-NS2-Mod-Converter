@@ -179,8 +179,15 @@ def main(deliver):
             p=folder/n
             p.parent.mkdir(parents=True,exist_ok=True)
             p.write_bytes(b)
+        # The fixture writer is in the long-lived test-driver process. On
+        # Windows ctypes keeps its loaded DLL mapped until process exit.
+        # Use the identical *build-only* copy outside the extracted tree,
+        # so cleanup tests the EXEs rather than the writer's own DLL handle.
+        writer_lib=ROOT/'build'/'portable-deps'/'private'/lib.name
+        check(writer_lib.is_file() and sha(writer_lib)==sha(lib),
+              'fixture writer library differs from tested candidate')
         previous=os.environ.get('XC2_LIBARCHIVE')
-        os.environ['XC2_LIBARCHIVE']=str(lib)
+        os.environ['XC2_LIBARCHIVE']=str(writer_lib)
         try:
             write_7z(seven,rows)
         finally:
