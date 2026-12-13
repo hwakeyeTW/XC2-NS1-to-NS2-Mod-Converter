@@ -42,29 +42,42 @@ def write_7z(path, rows):
         f=getattr(a,n); f.restype=r; f.argtypes=args; return f
     new=bind('archive_write_new',P,[])
     fmt=bind('archive_write_set_format_7zip',I,[P])
-    op=bind('archive_write_open_filename',I,[P,S])
+    if os.name=='nt':
+        op=bind('archive_write_open_filename_w',I,[P,C.c_wchar_p])
+        filename=os.fspath(path)
+    else:
+        op=bind('archive_write_open_filename',I,[P,S])
+        filename=os.fsencode(path)
     header=bind('archive_write_header',I,[P,P])
     data=bind('archive_write_data',C.c_ssize_t,[P,S,C.c_size_t])
     close=bind('archive_write_close',I,[P])
     free=bind('archive_write_free',I,[P])
     entry_new=bind('archive_entry_new',P,[])
     entry_free=bind('archive_entry_free',None,[P])
-    pathname=bind('archive_entry_set_pathname_utf8',None,[P,S])
+    # Windows archive writer expects its native WCS representation for
+    # conversion to UTF-16LE; do not depend on the process ANSI code page.
+    if os.name=='nt':
+        pathname=bind('archive_entry_copy_pathname_w',None,[P,C.c_wchar_p])
+        encode_name=lambda n:n
+    else:
+        pathname=bind('archive_entry_set_pathname_utf8',None,[P,S])
+        encode_name=lambda n:n.encode('utf8')
+    error=bind('archive_error_string',S,[P])
     filetype=bind('archive_entry_set_filetype',None,[P,I])
     perm=bind('archive_entry_set_perm',None,[P,I])
     size=bind('archive_entry_set_size',None,[P,C.c_longlong])
     h=new()
     if not h: raise RuntimeError('archive_write_new failed')
     try:
-        if fmt(h)!=0 or op(h,os.fsencode(path))!=0: raise RuntimeError('7z writer open failed')
+        if fmt(h)!=0 or op(h,filename)!=0: raise RuntimeError('7z writer open failed')
         for n,b in rows:
             e=entry_new()
             try:
-                pathname(e,n.encode('utf8'))
+                pathname(e,encode_name(n))
                 filetype(e,stat.S_IFDIR if b is None else stat.S_IFREG)
                 perm(e,0o755 if b is None else 0o644)
                 size(e,0 if b is None else len(b))
-                if header(h,e)!=0: raise RuntimeError('7z writer header failed: '+n)
+                if header(h,e)!=0: raise RuntimeError('7z writer header failed: '+n+' '+repr(error(h)))
                 if b and data(h,b,len(b))!=len(b): raise RuntimeError('7z writer data failed')
             finally: entry_free(e)
         if close(h)!=0: raise RuntimeError('7z writer close failed')
