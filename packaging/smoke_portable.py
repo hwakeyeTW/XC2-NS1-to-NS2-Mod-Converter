@@ -217,8 +217,27 @@ def main(deliver):
         before=snapshot(out)
         failure=cli(exe,work,env,['convert',bad,*ref,'--output',out/'bad.zip'],2,'stderr')
         check(failure['publication_state']=='NOT_PUBLISHED' and snapshot(out)==before,'failed conversion published')
-        rejected=cli(exe,work,env,['convert',zpath,*ref,'--output',stock/'denied.zip'],2,'stderr')
-        check(rejected['publication_state']=='NOT_PUBLISHED','stock protection failure')
+        # Batch has the original stock/dump containment guard. Single folder
+        # conversion independently guards the source directory.
+        denied=cli(exe,work,env,['batch',zpath,*ref,'--output-dir',stock],2)
+        check(denied['completed']==0 and denied['not_run']==1,'stock protection failure')
+        denied=cli(exe,work,env,['convert',folder,*ref,'--output',folder/'denied.zip'],2,'stderr')
+        check(denied['reason_code']=='OUTPUT_CONFLICT' and
+              denied['publication_state']=='NOT_PUBLISHED','source protection failure')
+        # NTFS limits a filename component to 255 UTF-16 units. A report
+        # with an overlong component passes non-existing destination checks
+        # but cannot be linked; the already published ZIP must survive.
+        dest=out/'report-failure.zip'
+        report_path=out/('r'*256+'.json')
+        prior=snapshot(out)
+        denied=cli(exe,work,env,['convert',zpath,*ref,'--output',dest,'--report',report_path],2,'stderr')
+        check(denied['reason_code']=='REPORT_PUBLICATION_FAILED' and
+              denied['publication_state']=='PUBLISHED' and
+              denied['report_state']=='NOT_PUBLISHED','report failure recovery mismatch')
+        assert_zip(dest,zpath.stem,expected_model,expected_stream)
+        check(snapshot(out)=={**prior,dest.name:('file',sha(dest))},
+              'report failure changed prior outputs or left a partial artifact')
+        print('REPORT_FAILURE_RETAINS_PUBLISHED_ZIP PASS',flush=True)
         batch=cli(exe,work,env,['batch',zpath,invalid,seven,folder,*ref,'--output-dir',batch_out],2)
         check((batch['completed'],batch['failed'],batch['not_run'])==(3,1,0),'batch status mismatch')
         check([r['status'] for r in batch['items']]==['COMPLETED','FAILED','COMPLETED','COMPLETED'],'batch order')
@@ -254,7 +273,7 @@ def main(deliver):
         'source_commit':manifest['source_commit'],'source_tree':manifest['source_tree'],
         'checks':['version/help','actual analyze/convert ZIP/7z/folder','Unicode/space',
                   'CRC/root/attachment/model bytes','no-replace','mixed batch',
-                  'reference protection','private DLL no external fallback','GUI launch/close',
+                  'reference protection','report failure retains ZIP','private DLL no external fallback','GUI launch/close',
                   'source and application unchanged'],
         'scope':'Windows runner smoke, not clean offline physical-machine acceptance'
     },indent=2)+'\n',encoding='utf-8')

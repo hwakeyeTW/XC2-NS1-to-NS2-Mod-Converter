@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parent
 SYSTEM = set("""kernel32.dll kernelbase.dll ntdll.dll msvcrt.dll ucrtbase.dll
 advapi32.dll bcrypt.dll crypt32.dll user32.dll shell32.dll ole32.dll
 ws2_32.dll secur32.dll rpcrt4.dll shlwapi.dll gdi32.dll
-normaliz.dll version.dll psapi.dll winmm.dll""".split())
+normaliz.dll version.dll psapi.dll winmm.dll xmllite.dll""".split())
 
 
 def digest(path):
