@@ -26,7 +26,8 @@
 
 ## 附件與 Mod 根目錄
 
-- 明確一層具名 wrapper 保留原名；平面 ZIP/7z 使用來源 basename 去除最後一層副檔名，直接資料夾使用 basename。外層包住唯一具名內層時採內層名。只接受 romfs、atmosphere/contents/0100E95004038000/romfs、contents/0100E95004038000/romfs、0100E95004038000/romfs 的明確結構，可位於一層具名 Mod 之下。拒絕多根、錯誤 Title ID、多餘 wrapper、根外資料及不安全名稱。
+- 明確一層具名 wrapper 保留原名；平面 ZIP/7z 使用來源 basename 去除最後一層副檔名，直接資料夾使用 basename。外層包住唯一具名內層時採內層名。只接受 `romfs`、`<Title ID>/romfs`、`contents/<Title ID>/romfs`、`atmosphere/contents/<Title ID>/romfs` 的明確結構，可位於一層具名 Mod 之下。XC2-020 的來源 Title ID 僅允許 `0100E95004038000` 與 `0100E95004039001`（ASCII 大小寫不敏感）。拒絕多根、多個 romfs、其他 Title ID（含同族 ID）、多餘 wrapper、根外資料及不安全名稱。
+- 來源 Title wrapper 只供輸入封裝識別，輸出仍為標準 `<Mod root>/romfs/...`。目標固定為 XC2 NS2 Recomp 3.0.1，仍依完整 Build ID 及原精確 logical path 查找 stock donor；不新增 DLC 專屬 donor namespace 或宣稱實體 NS2／所有 DLC 資源相容。缺少或歧義 donor、格式及 Shader 不相容仍拒絕。
 - 可攜名稱限制：每個路徑元件（含副檔名、Mod 根與各層父目錄）必須同時不超過 255 UTF-16 code units 及 255 UTF-8 bytes；原始、canonical、最終 ZIP 與重讀均驗證。超限拒絕（PATH_COMPONENT_TOO_LONG；ZIP 重讀失敗保留 ZIP_PUBLICATION_FAILED 外層分類），不截斷或改名。UTF-8 上限可能拒絕部分 Windows 可接受名稱；不保證完整路徑長度、MAX_PATH／long-path 設定或所有檔案系統／別名相容性。
 - 保守碰撞判定使用 NFC、upper、casefold 產生比較鍵（不改寫實際名稱），可能較實際檔案系統嚴格。資料夾輸入不支援 hard-linked regular file；任一 16 位十六進位元件現行視為控制名稱，普通附件子目錄亦可能因此被拒，例如 docs/1234567890123456/README；不表示該目錄必然是遊戲控制資料。
 - 遊戲與控制區域之外，PNG/JPG/JPEG/WebP/GIF/BMP、TXT/MD/PDF、無副檔名 README/LICENSE/NOTICE/COPYING/CHANGELOG 可原樣保留，含空檔；保留相對邏輯根的大小寫、Unicode、空白及子目錄，完全不執行或渲染。未知、可執行、腳本、巢狀封包及 romfs、exefs、cheats、exefs_patches、.ard、opts 等區域的未支援資源不視為附件。
