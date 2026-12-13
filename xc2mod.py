@@ -9,7 +9,7 @@ from pathlib import Path, PurePosixPath
 from xc2mod_core import Failure, LIMIT, STREAM0_LIMIT, require
 from xc2mod_core.formats import align, inflate, mx_offset, parse_drsm, put, shader_names, SYMBOLS, u32, xbc1
 from xc2mod_core.model import patch_pair
-from xc2mod_core import catalog, profiles
+from xc2mod_core import catalog, profiles, batch
 from xc2mod_core.catalog import arh_matches, stock_file, xor4
 from xc2mod_core.profiles import version_check
 
@@ -417,11 +417,23 @@ def convert(files, root, main, output, name, *, context=None):
     return report
 
 
+def batch_convert(inputs, root, main, output_dir):
+    """GUI-callable batch orchestration; no stdout or global CLI state."""
+    return batch.run_batch(inputs,root,main,output_dir,intake=intake,convert=convert,
+                           write_report=write_report,safe_name=safe_name,path_key=path_key,
+                           outside_source=outside_source)
+
+
 def main(argv=None):
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--version',action='version',version=VERSION);sp=p.add_subparsers(dest='command',required=True)
     a=sp.add_parser('analyze');a.add_argument('input');a.add_argument('--report')
     a=sp.add_parser('convert');a.add_argument('input');a.add_argument('--stock-romfs',required=True);a.add_argument('--main',required=True);a.add_argument('--output',required=True);a.add_argument('--name',default='XC2 Model Mod');a.add_argument('--report')
+    a=sp.add_parser('batch');a.add_argument('inputs',nargs='+');a.add_argument('--stock-romfs',required=True);a.add_argument('--main',required=True);a.add_argument('--output-dir',required=True)
     args=p.parse_args(argv)
+    if args.command=='batch':
+        summary=batch_convert(args.inputs,args.stock_romfs,args.main,args.output_dir)
+        # One parseable JSON document even on legacy stdout encodings.
+        print(json.dumps(summary,indent=2,ensure_ascii=True)); return summary['rc']
     publication_state='NOT_PUBLISHED' if args.command=='convert' else 'NOT_REQUESTED'
     report_state='NOT_PUBLISHED' if args.report else 'NOT_REQUESTED'
     r=None; stage='INPUT'
