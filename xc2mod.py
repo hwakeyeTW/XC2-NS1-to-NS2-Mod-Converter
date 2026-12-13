@@ -363,8 +363,12 @@ def write_zip(path, files, root, *, verify_reference=None):
     publish_file(path,build,'ZIP',verify_reference=verify_reference)
 
 
-def write_report(path, text):
-    publish_file(path,lambda tmp: tmp.write_text(text+'\n',encoding='utf8'),'REPORT')
+def write_report(path, text, *, verify_reference=None):
+    build=lambda tmp: tmp.write_text(text+'\n',encoding='utf8')
+    if verify_reference is None:
+        publish_file(path,build,'REPORT')
+    else:
+        publish_file(path,build,'REPORT',verify_reference=verify_reference)
 
 
 def outside_source(package, destination):
@@ -417,11 +421,13 @@ def convert(files, root, main, output, name, *, context=None):
     return report
 
 
-def batch_convert(inputs, root, main, output_dir):
+def batch_convert(inputs, root, main, output_dir, *, on_progress=None,
+                  should_cancel=None, on_destination=None):
     """GUI-callable batch orchestration; no stdout or global CLI state."""
     return batch.run_batch(inputs,root,main,output_dir,intake=intake,convert=convert,
                            write_report=write_report,safe_name=safe_name,path_key=path_key,
-                           outside_source=outside_source)
+                           outside_source=outside_source,on_progress=on_progress,
+                           should_cancel=should_cancel,on_destination=on_destination)
 
 
 def main(argv=None):

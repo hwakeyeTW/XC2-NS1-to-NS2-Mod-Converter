@@ -16,11 +16,11 @@
 - 保守的 Shader 移植：相同 SPCH slot 數量、每一 slot 均有可辨識名稱、NS1 名稱集合為 NS2 同索引名稱集合的子集。
 - 重建 XBC1、更新 DRSM stream flags／entry／stream offsets、同步 WIMDO header、重新解壓驗證，保留非 Shader stream tail。
 - XC2-019：有限被動附件原樣保留，輸出唯一具名 Mod 根（含 mod.json、romfs、附件及必要目錄 entries），逐項重讀路徑、CRC 與 bytes 後才 no-replace 發布。報告使用 CONVERTED_STATIC，不等於已實測可用。
-- CLI 與單件操作的 Tkinter GUI 原型。
+- CLI 與繁體中文 Tkinter GUI（單件及批次操作）。
 
 ### 尚未實作／驗證
 
-不同 Shader slot 數量、重排序 Shader slot、複雜命名重映射、ARC/SAR1、單一模型沒有配對 WISMT 的遷移、BDAT、ExeFS、金手指、其他資源類型、批次 GUI、Windows 打包成 EXE 均不支援。現階段不做猜測或複製不相容資源。若某個項目不能確認，整包不轉換。
+不同 Shader slot 數量、重排序 Shader slot、複雜命名重映射、ARC/SAR1、單一模型沒有配對 WISMT 的遷移、BDAT、ExeFS、金手指、其他資源類型、Windows 打包成 EXE 均不支援。現階段不做猜測或複製不相容資源。若某個項目不能確認，整包不轉換。
 
 **封裝契約（XC2-019 開發候選）：** 只承諾經驗證的一般非性化角色外觀、服裝及必要相依資源。ARC/SAR1 視需求納入，其他資源格式延後。既有作者 mod.json、未知附件或遊戲載入區域一律明確拒絕；未實作 metadata 合併。
 
@@ -35,7 +35,7 @@
 - 例如 Example.zip 包含 Example/romfs/...、Example/Preview.PNG、Example/docs/說明.txt，輸出 ZIP 含 Example/、Example/mod.json、Example/romfs/...、Example/Preview.PNG、Example/docs/說明.txt 及所有必要父目錄 entries；不再產生平面 ZIP。空目錄、容器時間戳及壓縮方法不保留。報告為外部 JSON。
 - 報告 mod_root 及 files 的 input_path、logical_path、output_path 分別描述原 entry、邏輯路徑、規劃輸出路徑（分析不代表實際發布）；pairs 只記模型，attachments、unsupported 分列。分析附件使用 PRESERVE_ELIGIBLE；ZIP 完整重讀並發布後才標記 PRESERVED_UNCHANGED，附 input_sha256/output_sha256 及 bytes。原樣複製不代表遊戲資源相容性。
 
-同索引的名稱比對是保守的靜態啟發式檢查，不能證明 Shader 語義完全相同；程式無法確認使用者提供的 main 與 RomFS 是否取自同一份 Dump，應由使用者確保。ARH raw/XBC1 分支具合成測試證據；Owner 已回報真實轉換成功，但沒有提供使用分支與詳細環境，故不宣稱所有真實 archive 分支已通過。GUI 僅具原型及語法檢查，尚無獨立視窗驗收紀錄。
+同索引的名稱比對是保守的靜態啟發式檢查，不能證明 Shader 語義完全相同；程式無法確認使用者提供的 main 與 RomFS 是否取自同一份 Dump，應由使用者確保。ARH raw/XBC1 分支具合成測試證據；Owner 已回報真實轉換成功，但沒有提供使用分支與詳細環境，故不宣稱所有真實 archive 分支已通過。GUI 提供單件及循序批次操作；headless／CI 測試不等同實際 Windows 視窗驗收。
 
 ## 安裝（完全離線）
 
@@ -66,7 +66,15 @@ py -3 xc2mod.py convert "D:\Mods\ModelMod.zip" --stock-romfs "D:\XC2\dump\base\r
 
 Linux 將 `py -3` 換成 `python3`。輸出與報告的父目錄應存在；不覆寫現有檔案。ZIP 與 JSON 報告各自在其目的目錄準備完整暫存檔，再以同磁碟區 hard link 進行 no-replace 發布。兩個目的位置都需要支援 hard link 的本機檔案系統（例如 NTFS/ext4）；FAT/exFAT 等不支援時明確回報發布失敗。兩份檔案不是同一個跨檔案原子交易。
 
-GUI：Windows 執行 `start_gui.cmd` 或 `py -3 gui.py`。Linux 執行 `python3 gui.py`。選擇來源、stock RomFS、main 和新輸出 ZIP，再按 Analyze 或 Convert。GUI 未在有視窗的環境測試。
+GUI：Windows 執行 `start_gui.cmd` 或 `py -3 gui.py`，Linux 執行 `python3 gui.py`。需要 Tkinter。選擇共用 NS2 RomFS、exefs/main 後，在「單件」頁選擇來源與新輸出 ZIP，使用「分析」或「轉換」（Analyze／Convert）。分析只需要來源；既有輸出不覆蓋。
+
+### 批次 GUI（XC2-015）
+
+- 「批次」頁可加入多個 ZIP／7z、逐個加入資料夾，以「上移／下移」調整明確順序，或移除／清空。選擇既存且合法的輸出目錄，再開始批次。沒有遞迴搜尋、自動改名或平行轉換；7z 仍需要上述 libarchive。
+- 共用 XC2-014 Batch API：顯示目前項目、完成／失敗／未執行數、原 reason_code、完整 JSON 摘要及重根／復原資訊。工作中鎖定兩頁的輸入與開始按鈕。「安全取消」只在下一件開始前生效，當前件完整處理 ZIP／報告後才停止；未執行項目為 NOT_RUN，已發布成品保留。忙碌關窗須確認並等待 worker 完成；單件工作不強制中止。最後一件已完成則不虛報取消。
+- 批次結束後可指定新 JSON 檔名（預設建議 batch-summary.json），手動匯出完整摘要到該批次原輸出目錄。若已存在、Windows 等價名稱衝突、輸出目錄身分已變或來源／stock／dump 安全檢查失敗，拒絕匯出；摘要仍可在 GUI 查看。保留原每件 ZIP／JSON，不自動另存摘要。
+- 設定僅於本機記住最近選擇／使用的兩個目標路徑，UTF-8 JSON 欄位為 stock、main。Windows：`%LOCALAPPDATA%/XC2-Mod-Converter/settings.json`（無 LOCALAPPDATA 時使用使用者家目錄 AppData/Local）；其他平台：`$XDG_CONFIG_HOME/XC2-Mod-Converter/settings.json` 或 `~/.config/XC2-Mod-Converter/settings.json`。不保存來源佇列、報告或資產、不連網；設定損毀／不可寫或與受保護路徑衝突時提示並允許繼續。請勿提交本機設定。
+- headless／CI 可驗證狀態、取消邊界和合成資料轉換；實際 Windows 操作、直接 7z 及遊戲內效果需另行驗收。
 
 ## 批次轉換（XC2-014）
 
@@ -79,7 +87,7 @@ py -3 xc2mod.py batch "D:\Mods\Mod A.zip" "D:\Mods\Mod B.7z" "D:\Mods\Mod C" --s
 - `--output-dir` 必須是已存在且可發布 hard link 的合法目錄，位於所有本批來源資料夾及 stock RomFS／已識別的 dump 之外。不要在執行期間改動來源、參照、目的目錄或其別名。每件依確認的 `mod_root` 原名產生 `<mod_root>-NS2.zip` 及 `<mod_root>-NS2.json`；ZIP 內仍是原根，metadata 顯示名稱取同一根（等同單件 `--name <mod_root>`）。不截斷、不自動改名、不覆寫；同名／Windows 等價名稱或既有目的檔拒絕，即使首次取得根名的項目失敗也不轉讓該名稱。根名及碰撞提示不代表解壓時可混用。已明確列出的來源檔名即使尚不存在，也不能被前一件成品佔用。
 - 同一 ReferenceContext 共用一次 lazy ARH 索引（全 loose 為零次）。一般單件輸入、格式、donor、目的衝突或發布錯誤會記錄並續辦；`REFERENCE_CHANGED` 或共同 context 失效停止後續，保留已發布成品，不自動改換 context。共通初始化／不安全目的目錄錯誤不開始轉換。每件成功後不保留大型 payload 或完整成功報告在摘要。
 - 合法 batch 呼叫的 stdout 是單一 JSON summary：`total`、`completed`、`failed`、`not_run`、`rc`、`error`（共通原因或 null）、`duplicate_roots`（根名與 1-based 輸入序號）、`items`（原輸入順序）。各 item 有 `input`、`mod_root`、`output`、`report_path`（未知為 null）、`status`（COMPLETED／FAILED／NOT_RUN）、`rc`（0／2／null）、`reason`、`reason_code`、`publication_state`、`report_state`。目的路徑已知不代表已發布；狀態只描述本次執行。全部成功 RC0，任一失敗／未執行或共通錯誤 RC2。參數語法錯誤仍由 argparse 回報。
-- 若 ZIP 已發布而報告或清理失敗，該 item 仍為 FAILED／RC2，保留 ZIP，摘要的 `recovery` 與 `result` 提供復原資訊；不能把既有同名檔案視為本次發布，也不要刪除 ZIP 後盲目重試。沒有整批交易或回滾。Batch 不代表已完成遊戲內驗收，本次未提供 Batch GUI 或取消／並行功能。
+- 若 ZIP 已發布而報告或清理失敗，該 item 仍為 FAILED／RC2，保留 ZIP，摘要的 `recovery` 與 `result` 提供復原資訊；不能把既有同名檔案視為本次發布，也不要刪除 ZIP 後盲目重試。沒有整批交易或回滾。Batch 不代表已完成遊戲內驗收，Batch CLI 不提供取消或並行功能；GUI 的合作式安全取消不改變既有 CLI 契約。
 
 ## 結果狀態
 

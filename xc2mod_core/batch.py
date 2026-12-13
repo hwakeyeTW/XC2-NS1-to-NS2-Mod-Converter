@@ -79,6 +79,40 @@ class _Destinations:
                 'Windows-equivalent destination already exists',code)
 
 
+class SummaryDestination:
+    """GUI-only export capability bound to the batch's original destination.
+
+    Retain paths/identity, not asset payloads. Check both original and current
+    source names, including future inputs, and recheck just before publication.
+    """
+    def __init__(self, dest):
+        self._dest=dest
+        original=[dest.main,dest.main.resolve()]
+        for source in dest.inputs:
+            original.extend(dest._source_locations(source))
+        self._original_keys=frozenset(dest._key(p) for p in original)
+
+    def write(self, filename, summary, *, safe_name, write_report):
+        require(isinstance(filename,str) and filename and
+                '/' not in filename and '\\' not in filename and
+                safe_name(filename)==filename and Path(filename).suffix.lower()=='.json',
+                'summary requires a new JSON filename in the original output directory',
+                'REPORT_CONFLICT')
+        dest=self._dest
+        path=dest.directory/filename
+
+        def verify():
+            require(dest._key(path) not in self._original_keys,
+                    'summary conflicts with an original batch input or target NSO',
+                    'REPORT_CONFLICT')
+            dest.target(path,'REPORT_CONFLICT')
+
+        verify()
+        write_report(path,json.dumps(summary,indent=2,ensure_ascii=False),
+                     verify_reference=verify)
+        return path
+
+
 def _row(source):
     return dict(input=str(source),mod_root=None,output=None,report_path=None,
                 status='NOT_RUN',rc=None,reason=None,reason_code=None,
@@ -139,29 +173,42 @@ def _summary(rows,error,path_key):
                 duplicate_roots=duplicates,items=rows)
 
 
-def run_batch(inputs,root,main,output_dir,*,intake,convert,write_report,safe_name,path_key,outside_source):
+def run_batch(inputs,root,main,output_dir,*,intake,convert,write_report,safe_name,path_key,outside_source,
+              on_progress=None,should_cancel=None,on_destination=None):
     """Return an ordered JSON-compatible summary without printing or retaining assets.
 
     The facade supplies the existing operations; this module does not import the
     facade or create another parser/converter. One reference context per batch.
+    Optional GUI observers receive (event, zero-based index, scalar row copy)
+    and the export capability. Cancellation is cooperative at item admission.
     """
     rows=[_row(p) for p in inputs]; error=None
     try:
         require(rows,'batch requires at least one input','FAILED')
         require(Path(root).is_dir(),'stock RomFS directory is missing','MISSING_REFERENCE')
         dest=_Destinations([row['input'] for row in rows],root,main,output_dir,path_key)
+        if on_destination is not None: on_destination(SummaryDestination(dest))
         context=catalog.ReferenceContext(root,main)
         context.verify()
     except _ERRORS as exc:
         error=_reason(exc,'BATCH_INIT')
     if error is None:
         claimed=set()
-        for row in rows:
+        for index,row in enumerate(rows):
             try: context.verify()
             except _ERRORS as exc:
                 error=_reason(exc,'REFERENCE'); break
+            # Verify first: cancellation must not hide an actual reference error.
+            # Once admitted, finish the entire item's ZIP and report processing.
+            if should_cancel is not None and should_cancel():
+                error=dict(reason='Batch cancelled before next item',reason_code='CANCELLED')
+                break
+            if on_progress is not None:
+                on_progress('STARTED',index,dict(row))
             _one(row,root,main,context,dest,claimed,intake=intake,convert=convert,
                  write_report=write_report,safe_name=safe_name,outside_source=outside_source)
+            if on_progress is not None:
+                on_progress('FINISHED',index,{k:v for k,v in row.items() if k!='result'})
             if row['reason_code']=='REFERENCE_CHANGED':
                 error={k:row[k] for k in ('reason','reason_code')}; break
             if row['status']=='FAILED':
