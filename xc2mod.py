@@ -214,8 +214,16 @@ def read_7z(path):
         op=bind('archive_read_open_filename',I,[P,S,C.c_size_t])
         filename=os.fsencode(path)
     nxt=bind('archive_read_next_header',I,[P,C.POINTER(P)]);
-    name=bind('archive_entry_pathname_utf8',S,[P]); size=bind('archive_entry_size',C.c_longlong,[P]); typ=bind('archive_entry_filetype',I,[P]);
-    link=bind('archive_entry_hardlink',S,[P]); read=bind('archive_read_data',C.c_ssize_t,[P,P,C.c_size_t]);
+    if sys.platform=='win32':
+        # 7z stores UTF-16LE names; use libarchive's native wide representation
+        # instead of a potentially lossy conversion through the ANSI code page.
+        name=bind('archive_entry_pathname_w',C.c_wchar_p,[P])
+        link=bind('archive_entry_hardlink_w',C.c_wchar_p,[P])
+    else:
+        name=bind('archive_entry_pathname_utf8',S,[P])
+        link=bind('archive_entry_hardlink',S,[P])
+    size=bind('archive_entry_size',C.c_longlong,[P]); typ=bind('archive_entry_filetype',I,[P]);
+    read=bind('archive_read_data',C.c_ssize_t,[P,P,C.c_size_t]);
     free=bind('archive_read_free',I,[P]); skip=bind('archive_read_data_skip',I,[P]);
     h=new(); require(h,'cannot initialize libarchive'); total=0; count=0
     try:
@@ -226,7 +234,7 @@ def read_7z(path):
             if rc==1: break
             require(rc==0,'7z header/read error')
             count+=1; require(count<=MAX_FILES,'too many archive entries')
-            raw=name(e); require(raw is not None,'invalid UTF-8 path'); n=safe_name(raw.decode('utf-8'))
+            raw=name(e); require(raw is not None,'invalid Unicode path'); n=safe_name(raw if isinstance(raw,str) else raw.decode('utf-8'))
             t=typ(e); require(t in (stat.S_IFDIR,stat.S_IFREG) and not link(e),'nonregular 7z entry')
             if t==stat.S_IFDIR:
                 require(skip(h)==0,'cannot skip directory'); yield n,None; continue

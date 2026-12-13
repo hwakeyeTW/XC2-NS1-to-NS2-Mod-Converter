@@ -54,7 +54,15 @@ def write_7z(path, rows):
     free=bind('archive_write_free',I,[P])
     entry_new=bind('archive_entry_new',P,[])
     entry_free=bind('archive_entry_free',None,[P])
-    pathname=bind('archive_entry_set_pathname_utf8',None,[P,S])
+    # Windows archive writer expects its native WCS representation for
+    # conversion to UTF-16LE; do not depend on the process ANSI code page.
+    if os.name=='nt':
+        pathname=bind('archive_entry_copy_pathname_w',None,[P,C.c_wchar_p])
+        encode_name=lambda n:n
+    else:
+        pathname=bind('archive_entry_set_pathname_utf8',None,[P,S])
+        encode_name=lambda n:n.encode('utf8')
+    error=bind('archive_error_string',S,[P])
     filetype=bind('archive_entry_set_filetype',None,[P,I])
     perm=bind('archive_entry_set_perm',None,[P,I])
     size=bind('archive_entry_set_size',None,[P,C.c_longlong])
@@ -65,11 +73,11 @@ def write_7z(path, rows):
         for n,b in rows:
             e=entry_new()
             try:
-                pathname(e,n.encode('utf8'))
+                pathname(e,encode_name(n))
                 filetype(e,stat.S_IFDIR if b is None else stat.S_IFREG)
                 perm(e,0o755 if b is None else 0o644)
                 size(e,0 if b is None else len(b))
-                if header(h,e)!=0: raise RuntimeError('7z writer header failed: '+n)
+                if header(h,e)!=0: raise RuntimeError('7z writer header failed: '+n+' '+repr(error(h)))
                 if b and data(h,b,len(b))!=len(b): raise RuntimeError('7z writer data failed')
             finally: entry_free(e)
         if close(h)!=0: raise RuntimeError('7z writer close failed')
