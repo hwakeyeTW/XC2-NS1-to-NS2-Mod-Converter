@@ -361,4 +361,166 @@ class TestBatch(unittest.TestCase):
         self.not_published(r['items'][1],'INPUT_FAILED')
 
 
+
+    # R2: snapshot directories and links as well as ordinary file bytes.
+    # Never traverse a symlink, even if it denotes a directory.
+    def dump_tree(self):
+        state={}
+        def walk(directory):
+            for p in directory.iterdir():
+                name=p.relative_to(self.tmp).as_posix()
+                if p.is_symlink(): state[name]=('link',os.readlink(p))
+                elif p.is_dir():
+                    state[name]=('dir',None); walk(p)
+                else: state[name]=('file',p.read_bytes())
+        walk(self.tmp)
+        return state
+
+    def dump_fixture(self):
+        dump=self.tmp/'Dump'; self.stock=dump/'romfs'; self.stock.mkdir(parents=True)
+        self.put_loose(); inside=dump/'results'; inside.mkdir()
+        (inside/'existing.txt').write_bytes(b'keep existing content')
+        sources=[self.source('Alias A.zip',resource=DLC),self.source('Alias B',kind='folder')]
+        return dump,inside,sources
+
+    def dump_denied(self,sources,main,out,code='OUTPUT_CONFLICT'):
+        before=self.dump_tree()
+        with mock.patch.object(x,'intake',wraps=x.intake) as intake, \
+             mock.patch.object(x,'convert',wraps=x.convert) as convert, \
+             mock.patch.object(x,'write_report',wraps=x.write_report) as report:
+            r=self.cli(sources,main=main,out=out)
+            self.assertEqual(r['rc'],2); self.counts(r,0,0,len(sources))
+            self.assertEqual(r['error']['reason_code'],code)
+            self.assertEqual(r['total'],len(sources)); self.assertEqual(r['duplicate_roots'],[])
+            for row in r['items']:
+                self.not_published(row,code,'NOT_RUN')
+                self.assertIsNone(row['mod_root']); self.assertIsNone(row['output']); self.assertIsNone(row['report_path'])
+            # Exercise the GUI-callable API separately, not just CLI dispatch.
+            self.assertEqual(x.batch_convert(sources,self.stock,main,out),r)
+            intake.assert_not_called(); convert.assert_not_called(); report.assert_not_called()
+        self.assertEqual(self.dump_tree(),before)
+
+    def dump_success(self,sources,main):
+        before=self.dump_tree()
+        r=self.cli(sources,main=main); self.counts(r,2,0,0)
+        self.assertEqual(r['rc'],0); self.assertIsNone(r['error'])
+        added=set()
+        for row,root in zip(r['items'],('Alias A','Alias B')):
+            self.completed(row,root,P1,self.loose,'LOOSE')
+            for path in (row['output'],row['report_path']):
+                added.add(Path(path).relative_to(self.tmp.resolve()).as_posix())
+        after=self.dump_tree()
+        self.assertEqual(set(after)-set(before),added)
+        self.assertEqual({k:v for k,v in after.items() if k not in added},before)
+
+    def dump_link(self,path,target,*,directory=False):
+        try: path.symlink_to(target,target_is_directory=directory)
+        except OSError as error:
+            if os.name=='nt' and (getattr(error,'winerror',None) in (5,50,1314) or
+                                  error.errno in (errno.EACCES,errno.EPERM,errno.ENOTSUP)):
+                self.skipTest('Windows real symlink unavailable: '+str(error))
+            raise
+        self.assertTrue(path.is_symlink())
+        self.assertEqual(path.resolve(strict=True),target.resolve(strict=True))
+
+    def test_dump_file_alias_real(self):
+        dump,inside,sources=self.dump_fixture()
+        exefs=dump/'ExEfS'; exefs.mkdir(); target=nso(self.tmp/'external-main.bin')
+        main=exefs/'main'; self.dump_link(main,target)
+        for out in (dump,inside):
+            with self.subTest(out=out): self.dump_denied(sources,main,out)
+        self.dump_success(sources,main)
+
+    def test_dump_directory_alias_real(self):
+        dump,inside,sources=self.dump_fixture()
+        external=self.tmp/'binary-store'; external.mkdir(); target=nso(external/'main.bin')
+        exefs=dump/'exefs'; self.dump_link(exefs,external,directory=True); main=exefs/target.name
+        self.assertEqual(main.resolve(strict=True),target.resolve(strict=True))
+        for out in (dump,inside):
+            with self.subTest(out=out): self.dump_denied(sources,main,out)
+        self.dump_success(sources,main)
+
+    def test_dump_dual_roots_and_root_alias_real(self):
+        dump,inside,sources=self.dump_fixture()
+        exefs=dump/'exefs'; exefs.mkdir()
+        other=self.tmp/'OtherDump'; (other/'ExEfS').mkdir(parents=True)
+        target=nso(other/'ExEfS'/'main.bin'); other_inside=other/'results'; other_inside.mkdir()
+        main=exefs/'main'; self.dump_link(main,target)
+        alias=self.tmp/'Dump Alias'; self.dump_link(alias,dump,directory=True)
+        # The lexical dump root itself can be an alias; protect its real root
+        # as well as the second root found through the resolved NSO.
+        for supplied in (main,alias/'exefs'/'main'):
+            for out in (inside,other_inside):
+                with self.subTest(supplied=supplied,out=out): self.dump_denied(sources,supplied,out)
+        resolved_only=self.tmp/'NSO Alias'; self.dump_link(resolved_only,target)
+        self.dump_denied(sources,resolved_only,other_inside)
+        self.dump_success(sources,alias/'exefs'/'main')
+
+    def test_dump_direct_and_standalone_nso(self):
+        dump,inside,sources=self.dump_fixture()
+        exefs=dump/'exefs'; exefs.mkdir(); main=nso(exefs/'main')
+        self.dump_denied(sources,main,inside); self.dump_success(sources,main)
+        # A standalone NSO does not identify a dump, even when the output
+        # shares its parent directory. Do not infer a root from that parent.
+        standalone=self.tmp/'standalone'; standalone.mkdir(); main=nso(standalone/'target.bin')
+        self.out=standalone/'results'; self.out.mkdir()
+        self.dump_success(sources,main)
+
+    def test_dump_alias_resolution_controlled(self):
+        # Cross-platform deterministic resolution oracle. This is NOT a real
+        # alias/junction test; only the destination guard sees a resolved path
+        # override. No conversion is invoked for these controlled negatives.
+        dump,inside,sources=self.dump_fixture()
+        exefs=dump/'exefs'; exefs.mkdir(); main=nso(exefs/'main')
+        external=self.tmp/'binary-store'; external.mkdir(); target=nso(external/'main.bin')
+        other=self.tmp/'OtherDump'; (other/'ExEfS').mkdir(parents=True)
+        resolved=nso(other/'ExEfS'/'target.bin'); other_inside=other/'results'; other_inside.mkdir()
+        root_alias=self.tmp/'Dump Alias'; (root_alias/'exefs').mkdir(parents=True)
+        alias_main=nso(root_alias/'exefs'/'main')
+        resolve=Path.resolve
+        cases=(
+            (main,{main:target.resolve()},(inside,)),
+            (main,{main:resolved.resolve()},(inside,other_inside)),
+            (self.main,{self.main:resolved.resolve()},(other_inside,)),
+            (alias_main,{alias_main:target.resolve(),root_alias:dump.resolve()},(inside,)),
+        )
+        for supplied,mapping,blocked in cases:
+            def controlled(path,*args,**kwargs):
+                return mapping[path] if path in mapping else resolve(path,*args,**kwargs)
+            with mock.patch.object(Path,'resolve',controlled):
+                for out in blocked:
+                    with self.subTest(supplied=supplied,out=out): self.dump_denied(sources,supplied,out)
+                # External output is legal for these resolutions. Check the
+                # guard only, without fabricating catalog file identities.
+                dest=x.batch._Destinations(sources,self.stock,supplied,self.out,x.path_key)
+                dest.target(dest.directory/'guard.zip','OUTPUT_CONFLICT')
+                dest.target(dest.directory/'guard.json','REPORT_CONFLICT')
+
+    def test_dump_root_resolution_failure_and_target_recheck(self):
+        dump,inside,sources=self.dump_fixture()
+        exefs=dump/'exefs'; exefs.mkdir(); main=nso(exefs/'main')
+        target=nso(self.tmp/'external.bin'); resolved=target.resolve(); out=self.out.resolve()
+        resolve=Path.resolve
+        def unavailable(path,*args,**kwargs):
+            if path==main: return resolved
+            if path==dump: raise PermissionError('synthetic unresolved dump root')
+            return resolve(path,*args,**kwargs)
+        with mock.patch.object(Path,'resolve',unavailable):
+            self.dump_denied(sources,main,self.out,'BATCH_INIT_FAILED')
+        before=self.dump_tree()
+        dest=x.batch._Destinations(sources,self.stock,main,self.out,x.path_key)
+        # Controlled recheck oracle only: make the root resolution conflict
+        # after admission without changing any real filesystem path.
+        def conflicting(path,*args,**kwargs):
+            if path==main: return resolved
+            if path==dump: return out
+            return resolve(path,*args,**kwargs)
+        with mock.patch.object(Path,'resolve',conflicting),mock.patch.object(dest,'check',wraps=dest.check) as check:
+            for name,code in (('guard.zip','OUTPUT_CONFLICT'),('guard.json','REPORT_CONFLICT')):
+                with self.assertRaises(x.Failure) as failure: dest.target(dest.directory/name,code)
+                self.assertEqual(failure.exception.code,'OUTPUT_CONFLICT')
+            self.assertEqual(check.call_count,2)
+        self.assertEqual(self.dump_tree(),before)
+
+
 if __name__=='__main__': unittest.main()

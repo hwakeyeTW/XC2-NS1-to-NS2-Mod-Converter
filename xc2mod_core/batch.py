@@ -54,6 +54,10 @@ class _Destinations:
         protected=[stock]
         # Recognize the documented dump layout without assuming an arbitrary
         # common ancestor is a dump (loose exports and standalone NSOs are valid).
+        # A stable NSO or exefs alias can erase the supplied dump layout.
+        # Resolve its root independently, and retain the resolved layout too.
+        if self.main.parent.name.lower()=='exefs':
+            protected.append(self.main.parent.parent.resolve(strict=True))
         if main.parent.name.lower()=='exefs':
             protected.append(main.parent.parent)
         for source in self.inputs:
