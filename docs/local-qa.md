@@ -1,3 +1,103 @@
+# Windows 本機 QA — XC2-010 多樣本驗收（首版範圍 A）
+
+**目前操作請使用本區。** 下方保留 XC2-004 的原始 alpha.1 歷史手冊；其平面 ZIP、舊報告及完整 CLI/GUI × loose/archive 矩陣不適用於本輪候選或 QA 精簡方案 A。
+
+## XC2-010：固定候選及前提
+
+- Candidate：`ff8e292200093574bae82756f3f1e0c52f035556d50eff9995cb0fabd125d8b9`；Tree：`2bef4aedd5ed2361aa220f63eaac634e7ead76676e1f7ce400146e93841e568c`；工具仍為 `0.1.0-alpha.1`（開發版本，非正式發布）。版本字串不等於來源 commit。
+- 依 [正式派工](https://github.com/hwakeyeTW/XC2-NS1-to-NS2-Mod-Converter/issues/12#issuecomment-7668421702)、[R2](https://github.com/hwakeyeTW/XC2-NS1-to-NS2-Mod-Converter/issues/12#issuecomment-7662093774)／[Owner 核准](https://github.com/hwakeyeTW/XC2-NS1-to-NS2-Mod-Converter/issues/12#issuecomment-7662132841) 及 [#11 首版 A](https://github.com/hwakeyeTW/XC2-NS1-to-NS2-Mod-Converter/issues/11#issuecomment-7668410549)。只需原成功 B01 一次最新候選正常回歸；兩個 DLC 包裝樣本 ZIP-A/B 既有 Analyze/Convert/解壓/Launcher PASS 沿用，待可觀察時補 in-game。非本輪完整排列矩陣或負例重演。
+- 核准的 Shader 範圍：NS1 WIMDO/WISMT 完整配對、NS2 同邏輯路徑唯一 exact donor、同 SPCH slot count、同 index、每個 Mod slot 有可辨識名稱且其集合為同索引 donor 的子集（legacy identity）。這是保守的靜態接受條件，不保證 Shader 語義或全部外觀效果。不同 count、非 identity/未證映射仍拒絕；B1 條件式擴充非 v0.1.0 阻擋項。
+- 只使用自行合法取得的原版資料及一般非性化外觀/服裝 Mod，完全離線、來源唯讀、新輸出；不提交原版/Mod/Shader、截圖、完整報告、實際資產雜湊或私有路徑。原版 RomFS 與 exefs/main 必須由 Owner 確認同一 3.0.1 dump，工具無法證明整份 dump 一致。
+- Windows 以目前 Python 3.12+（CI 3.12/3.13）及 Tkinter 原型操作；本輪是來源版而不是獨立 EXE。若已取得固定候選工具，在本機解壓/開啟該版本資料夾；不使用未知版本或覆蓋既有工具。直接 7z 需相容 libarchive（可設 XC2_LIBARCHIVE），手動解包改 folder 不等同直接 7z；本輪既有樣本為 ZIP，無須另做 7z/folder 測試。
+
+在固定工具目錄開 PowerShell，記錄實際工具 commit（Git checkout 才可使用 git 命令；若是固定來源封包，記其來源 commit 及工具封包 SHA-256，如有）、Windows 版本與 Python：
+
+```powershell
+py -3 --version
+py -3 xc2mod.py --version
+# 若為 Git 工作目錄且已安裝 git：
+git rev-parse HEAD
+git status --short
+```
+
+預期版本仍是 0.1.0-alpha.1；若使用不同 commit 或本地修改版本，明示，不把它當固定候選。預期 NS2 Recomp/目標版本 3.0.1、NSO0、20-byte Build ID `8BEF68ED1EEBC24BF7278040E63B83F6E417E2E2`。Convert 會核對 NSO0 與完整 Build ID；Analyze 的 target_build_id 是預期值，並未讀取 main。若需本機唯讀核對，可選用歷史手冊的 3 節 Build ID 指令（不需額外提供原始 NSO）。記錄實際結果，不猜測觀測 ID。
+
+## XC2-010：B01 一次正常操作
+
+1. 選與 [B01 原成功回執](https://github.com/hwakeyeTW/XC2-NS1-to-NS2-Mod-Converter/issues/7#issuecomment-7653208842) 相同的原始 ZIP、日常 archive 參照（含 bf2.arh/bf2.ard 的 RomFS 根）及同一 dump 的 exefs/main。若另有 loose 檔優先被取用，應記 mixed/unknown 或實際 stock_source_type，不能以混合根冒充純 archive。沒有原案例就記未重現及原因，不以其他 Mod 冒充。不要移動或刪除來源。
+2. 執行 `start_gui.cmd` 或 `py -3 gui.py`。NS1 Mod 選原 ZIP，按 Analyze，等視窗完成。至少一對完整模型、各 pair MISSING_REFERENCE 且 reference_checked=false、unsupported 為空才是正常 NS1 正例（附件可為 PRESERVE_ELIGIBLE）；這只表示基本配對，尚未查 donor。UNVERIFIED/FAILED/UNSUPPORTED 或其他錯誤須先記錄，不強迫 Convert。
+3. NS2 RomFS 選原版參照根，NS2 exefs/main 選對應 main，Output ZIP 選新的、父目錄存在且支援 hard link 的本機 NTFS 目的地。按 Convert 一次，等完成。正常 GUI 轉換：所有 pair CONVERTED_STATIC、reference_checked=true、publication_state=PUBLISHED；有附件則 PRESERVED_UNCHANGED。GUI 是單件介面，以來源 stem 作 metadata name，無 CLI RC 或獨立 report；記 N/A，不假定 GUI 錯誤包含 CLI 的全部結構欄位。
+4. 直接以本機解壓工具解壓至新資料夾，確認沒有錯誤，只有一個具名 Mod 根、內含 mod.json、romfs 與合法附件（有附件才核對）。mod.json 的 game=3.0.1，version=工具版本。檢查原預覽圖/說明等合法附件的原名、大小寫、Unicode、相對路徑及內容保留；如需確認 bytes 可本機比較，回執只填結果。不以 CRC OK 或檔名存在代替全部轉換驗證。
+5. 在 Recomp Launcher 匯入，確認無路徑錯誤；單獨啟用 B01，進入能觀察該 Mod 的場景，檢查實際模型、服裝、材質/貼圖與載入結果，記匿名異常。匯入與遊戲內效果分開記錄；不可觀察則 NOT_RUN（原因），不視為 PASS。
+6. 回報是否重現原成功路徑；不要求再以 CLI、loose、不同壓縮格式或錯誤 Build ID 重複。若失敗，保留來源及已存在輸出，按下節分流。所有後續尚未執行階段填 NOT_RUN。
+
+現行封裝由 #7/#30 定義，合法來源可包含唯一具名 Mod 根及明確 romfs / Title wrapper（允許來源 ID 0100E95004038000、0100E95004039001，ASCII 大小寫不敏感）。輸出範例：
+
+```text
+Example/
+  mod.json
+  romfs/...
+  Preview.PNG
+  docs/...
+```
+
+根名按合法來源根或 basename 決定，不由 Output ZIP 檔名或 CLI --name 改寫；來源 Title wrapper 不保留為遊戲資源路徑。不得出現根外散檔或平面 mod.json；空目錄、容器時間戳與壓縮方法不保證保留。既有作者 mod.json、未知/遊戲控制區域資源、不安全路徑與歧義不自動清除或猜測。附件支援清單與限制見 [README.md](../README.md)。
+
+## XC2-010：ZIP-A / ZIP-B 只補可觀察效果
+
+保留 [原 #30 回執](https://github.com/hwakeyeTW/XC2-NS1-to-NS2-Mod-Converter/issues/30#issuecomment-7667336517) 所對應的既有匯入成品（實測候選 `288d557b0fd91c00bacf10df3731304123397ddfdd5db3be7705fa8bf9f4079f`）。至本輪固定候選只有新增 tests/test_shader_mapping.py，產品 bytes 未變；原四階段結果有效沿用，不改寫為新版親測。兩樣本都因遊戲進度不能觀察而 NOT_RUN。待自然遊戲進度到達可觀察場景，各自單獨啟用、觀察模型/材質/貼圖/載入及穩定性，再記 in-game PASS/FAIL/NOT_RUN 及實際成品來源候選。無須為 QA 強行推進進度或重複轉換。若成品不再可用或條件改變，只補必要操作並另記版本。未取得附件檢核、實際 donor subtype、slot count 不補寫為 PASS。
+
+## XC2-010：可選 CLI 與診斷（不增加 Owner 測試負擔）
+
+若日常以 CLI 操作或 GUI 失敗需要現有 reason_code，可使用與固定候選一致的單件命令。範例請替換成自己的合法本機路徑，所有目的地使用新檔名；ZIP 與 report 均需支援 hard link 的目的檔案系統。若已有 B01 正常 GUI 回執，無須再執行以下命令。
+
+```powershell
+$src = 'D:\Mods\Example.zip'
+$stock = 'D:\XC2\dump\base\romfs'
+$main = 'D:\XC2\dump\base\exefs\main'
+$qa = Join-Path $env:TEMP ('XC2-QA-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $qa -ErrorAction Stop | Out-Null
+$analysis = Join-Path $qa 'B01-analysis.json'
+py -3 xc2mod.py analyze "$src" --report "$analysis"
+$analyzeRC = $LASTEXITCODE
+# 先核對分析合格才執行以下轉換
+$zip = Join-Path $qa 'B01-convert.zip'
+$report = Join-Path $qa 'B01-convert.json'
+py -3 xc2mod.py convert "$src" --stock-romfs "$stock" --main "$main" --output "$zip" --report "$report" --name "QA B01"
+$convertRC = $LASTEXITCODE
+```
+
+CLI RC0 仍須查實際 pairs 與 unsupported、RC1 為分析包含 FAILED/UNSUPPORTED、RC2 為輸入/轉換/發布等失敗。成功 CLI Convert：publication_state=PUBLISHED、指定 report 則 report_state=PUBLISHED；Analyze 為 publication_state=NOT_REQUESTED。RC2 時查 reason_code、publication_state、report_state；ZIP 已發布、report 未發布可由 stderr result 復原至新報告，保留已發布 ZIP，不盲目覆寫或重跑。兩個產物不構成跨檔原子交易。狀態描述本次發布，不表示同名檔案一定不存在。
+
+如需唯讀 CRC 檢查，對自己的新 ZIP 執行：
+
+```powershell
+py -3 -c "import sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); bad=z.testzip(); z.close(); print('CRC PASS' if bad is None else 'CRC FAIL'); sys.exit(0 if bad is None else 1)" "$zip"
+$zipTestRC = $LASTEXITCODE
+```
+
+現行報告的 pairs.wimdo/wismt 是**邏輯路徑**；files.output_path 與 attachments.output_path 是包含 mod_root 的 ZIP 路徑。若做可選成員雜湊比對，模型使用 mod_root + '/' + pair 邏輯路徑對 output_wimdo_sha256/output_wismt_sha256，附件使用 output_path 比較 input_sha256/output_sha256 與實際 bytes。不要使用下方歷史平面 ZIP 的成員定位指令。僅回報一致與否，不上傳報告。
+
+失敗按核准 R1/R2 分流：
+
+| 階段 | 接續方式 |
+|---|---|
+| INVALID_MOD_ROOT／封裝 | #30 契約；區分其他 metadata、路徑或未知資源錯誤，不自動修改輸入 |
+| 缺/歧義 exact donor、版本、REFERENCE_CHANGED | #9，確認合法本機參照，不能用 basename 或跨 donor 猜測 |
+| UNSUPPORTED_FORMAT 的 count/index/subset 不相容 | 首版 A 預期拒絕；若有具體必要外觀需求才依 #11 觸發 B1 研究，不以拒絕當相容 PASS |
+| DRSM/HCPS/WIMDO/非 Shader 或 ZIP/報告發布錯誤 | 按實際 reason/stage 分流；不推定都是 mapping 問題 |
+| Launcher/game 不正常 | 記錄實際 stage、匿名 reason/載入與可觀察症狀；不預判 Shader 原因 |
+
+必要時記現有 donor 類型、是否 exact 命中、匿名 Mod/stock slot count 及 identity 判斷；沒有就填未提供。新增診斷工具/介面須另核准。原始資源和輸出只留本機。
+
+## XC2-010：回執
+
+使用 [compatibility.md](compatibility.md) 的 XC2-010 精簡回執貼至 [Issue #12](https://github.com/hwakeyeTW/XC2-NS1-to-NS2-Mod-Converter/issues/12)。現場證據尚未取得者仍為 NOT_RUN/NOT_VERIFIED。文件交付不等於現場驗收結案。若發行前仍不能觀察 DLC 效果，交 Owner 依原發布條件裁決可宣告範圍；#17/#18 乾淨 Windows x64 EXE、7z/ZIP/folder 及成品驗收仍須完成，不新增重複 gate。
+
+---
+
+**以下全文為歷史 XC2-004 手冊，原文保留。** 僅適用歷史 main 54e04128…，不應當作現行候選操作步驟；#5 已結案。舊版平面 ZIP、舊 report 欄位及全排列模板已由上方現行區取代。
+
 # Windows 本機 QA 基準操作手冊（XC2-004）
 
 本手冊依 [#5](https://github.com/hwakeyeTW/XC2-NS1-to-NS2-Mod-Converter/issues/5) 與已結案的 [#2](https://github.com/hwakeyeTW/XC2-NS1-to-NS2-Mod-Converter/issues/2) 編寫。目標是重現原已成功的一般非性化外觀／服裝模型配對轉換，分開記錄靜態、Windows 操作與遊戲內效果。此文件不是實測完成報告；相容性矩陣及匿名回執見 [compatibility.md](compatibility.md)。
