@@ -212,7 +212,10 @@ class TestGuiBatchIntegration(unittest.TestCase):
     def setUp(self):
         td = tempfile.TemporaryDirectory(prefix='xc2 gui ')
         self.addCleanup(td.cleanup)
-        self.root = Path(td.name)
+        # Windows CI TEMP may be an 8.3 alias (RUNNER~1). The batch
+        # destination is intentionally canonical, so fixtures and simulated
+        # redirects must use the same physical directory representation.
+        self.root = Path(td.name).resolve(strict=True)
         self.stock = self.root/'目標 Dump'/'romfs'
         self.stock.mkdir(parents=True)
         exefs = self.stock.parent/'exefs'
@@ -480,7 +483,8 @@ class TestGuiBatchIntegration(unittest.TestCase):
         self.assertEqual(result.destination.directory,self.out.resolve())
         before=snapshot(self.root)
         path=Path(gui.export_summary(result,'批次 摘要.json'))
-        self.assertEqual(path,self.out/'批次 摘要.json')
+        self.assertEqual(path,self.out.resolve()/'批次 摘要.json')
+        self.assertTrue(path.samefile(self.out/'批次 摘要.json'))
         expected=(json.dumps(result.summary,indent=2,ensure_ascii=False)+'\n').replace('\n',os.linesep).encode('utf8')
         self.assertEqual(path.read_bytes(),expected)
         self.assertEqual(json.loads(path.read_bytes()),result.summary)
@@ -511,16 +515,27 @@ class TestGuiBatchIntegration(unittest.TestCase):
         self.assertEqual(snapshot(self.root),before)
 
     def test_summary_export_rechecks_stock_and_dump_relationships(self):
-        result,_=self.run_gui([self.source('A.zip')])
+        inputs=[self.source('A.zip')]
+        request=self.request(inputs)
+        result,_=self.run_gui(inputs)
         before=snapshot(self.root)
         real=Path.resolve
-        for alias in (self.stock,self.main.parent.parent):
+        # Model a resolved stock/dump alias to the real output directory.
+        # Check that the patch hits the original request anchor, not merely
+        # some alternate spelling that Windows may resolve differently.
+        target=self.out.resolve(strict=True)
+        for alias in (Path(request.stock).absolute(),Path(request.main).absolute().parent.parent):
+            hits=[]
             def redirected(path,*args,**kw):
-                return self.out if path==alias else real(path,*args,**kw)
+                if path==alias:
+                    hits.append(path)
+                    return target
+                return real(path,*args,**kw)
             with self.subTest(alias=alias), mock.patch.object(Path,'resolve',redirected):
-                with self.assertRaises(Failure):
+                with self.assertRaisesRegex(Failure,'outside all source Mod folders and stock data'):
                     gui.export_summary(result,'summary.json')
-        self.assertEqual(snapshot(self.root),before)
+                self.assertTrue(hits,'redirect must reach the destination protection check')
+            self.assertEqual(snapshot(self.root),before)
 
     def test_summary_export_rechecks_immediately_before_link(self):
         result,_=self.run_gui([self.source('A.zip')])
