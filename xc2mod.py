@@ -188,21 +188,38 @@ def as_package(files):
     return files if isinstance(files,ModPackage) else resolve_package(files.items(),'Mod')
 
 
-def read_7z(path):
-    # libarchive stream reader: never extract archive-controlled paths to disk.
+def _load_libarchive():
+    if sys.platform=='win32' and getattr(sys,'frozen',False):
+        # Frozen builds never consult an environment override or search PATH.
+        # All non-system dependencies are checked and kept beside this DLL.
+        path=Path(sys._MEIPASS)/'archive-runtime'/'libarchive-13.dll'
+        require(path.is_file(), 'Portable private libarchive is missing', 'MISSING_REFERENCE')
+        return C.CDLL(str(path),winmode=0x00000100|0x00000800)
     libname=os.environ.get('XC2_LIBARCHIVE') or ctypes.util.find_library('archive')
     require(libname, '7z requires libarchive; set XC2_LIBARCHIVE or unpack to a folder first')
-    a=C.CDLL(libname); P=C.c_void_p; I=C.c_int; S=C.c_char_p
+    return C.CDLL(libname)
+
+
+def read_7z(path):
+    # libarchive stream reader: never extract archive-controlled paths to disk.
+    a=_load_libarchive(); P=C.c_void_p; I=C.c_int; S=C.c_char_p
     def bind(n, r, args):
         fn=getattr(a,n); fn.restype=r; fn.argtypes=args; return fn
     new=bind('archive_read_new',P,[]); support=bind('archive_read_support_format_7zip',I,[P]);
-    op=bind('archive_read_open_filename',I,[P,S,C.c_size_t]); nxt=bind('archive_read_next_header',I,[P,C.POINTER(P)]);
+    # The Windows wide API accepts Unicode paths independently of the ANSI code page.
+    if sys.platform=='win32':
+        op=bind('archive_read_open_filename_w',I,[P,C.c_wchar_p,C.c_size_t])
+        filename=os.fspath(path)
+    else:
+        op=bind('archive_read_open_filename',I,[P,S,C.c_size_t])
+        filename=os.fsencode(path)
+    nxt=bind('archive_read_next_header',I,[P,C.POINTER(P)]);
     name=bind('archive_entry_pathname_utf8',S,[P]); size=bind('archive_entry_size',C.c_longlong,[P]); typ=bind('archive_entry_filetype',I,[P]);
     link=bind('archive_entry_hardlink',S,[P]); read=bind('archive_read_data',C.c_ssize_t,[P,P,C.c_size_t]);
     free=bind('archive_read_free',I,[P]); skip=bind('archive_read_data_skip',I,[P]);
     h=new(); require(h,'cannot initialize libarchive'); total=0; count=0
     try:
-        require(support(h)==0 and op(h,os.fsencode(path),65536)==0,'cannot open 7z')
+        require(support(h)==0 and op(h,filename,65536)==0,'cannot open 7z')
         e=P()
         while True:
             rc=nxt(h,C.byref(e))
@@ -477,4 +494,9 @@ def main(argv=None):
         if args.report: result['report_path']=args.report
         # ASCII JSON escapes survive legacy stderr encodings without losing Unicode.
         print(json.dumps(result,ensure_ascii=True),file=sys.stderr);return 2
-if __name__=='__main__': raise SystemExit(main())
+if __name__=='__main__':
+    # Frozen console pipes on Windows must preserve Unicode JSON independently
+    # of the user's ANSI code page; the source CLI contract is unchanged.
+    if sys.platform=='win32' and getattr(sys,'frozen',False):
+        sys.stdout.reconfigure(encoding='utf-8')
+    raise SystemExit(main())

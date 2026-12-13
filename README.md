@@ -39,7 +39,9 @@
 
 ## 安裝（完全離線）
 
-Python 3.12+。合成回歸 CI 涵蓋 Linux／Windows 的 Python 3.12/3.13；本機 GUI、實際遊戲內及 Portable 驗收另行進行。ZIP 與資料夾不需第三方 Python 套件。GUI 需要 Python 的 Tkinter。7z 需要系統已安裝的 libarchive 動態函式庫（Linux 常見）；Windows 可先使用本機 7-Zip 手動解包，再指定解包後的資料夾，或自行提供相容 libarchive DLL 路徑：`XC2_LIBARCHIVE`。不會自動下載任何依賴。
+Windows x64 Portable 工程候選使用內附 Python/Tk 及私有 libarchive，解壓後執行 XC2ModConverter.exe 或 xc2mod.exe，不需另裝依賴；請參閱 [Portable 使用及建置說明](docs/install.md)。實際驗收及發布依 Issue #17/#18。
+
+**下列為 Python 原始碼執行方式。** Python 3.12+。合成回歸 CI 涵蓋 Linux／Windows 的 Python 3.12/3.13；本機 GUI、實際遊戲內及 Portable 驗收另行進行。ZIP 與資料夾不需第三方 Python 套件。GUI 需要 Python 的 Tkinter。7z 需要系統已安裝的 libarchive 動態函式庫（Linux 常見）；Windows 可先使用本機 7-Zip 手動解包，再指定解包後的資料夾，或自行提供相容 libarchive DLL 路徑：`XC2_LIBARCHIVE`。不會自動下載任何依賴。
 
 在解壓本工具後的目錄執行：
 

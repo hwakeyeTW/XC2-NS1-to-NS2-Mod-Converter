@@ -42,7 +42,12 @@ def write_7z(path, rows):
         f=getattr(a,n); f.restype=r; f.argtypes=args; return f
     new=bind('archive_write_new',P,[])
     fmt=bind('archive_write_set_format_7zip',I,[P])
-    op=bind('archive_write_open_filename',I,[P,S])
+    if os.name=='nt':
+        op=bind('archive_write_open_filename_w',I,[P,C.c_wchar_p])
+        filename=os.fspath(path)
+    else:
+        op=bind('archive_write_open_filename',I,[P,S])
+        filename=os.fsencode(path)
     header=bind('archive_write_header',I,[P,P])
     data=bind('archive_write_data',C.c_ssize_t,[P,S,C.c_size_t])
     close=bind('archive_write_close',I,[P])
@@ -56,7 +61,7 @@ def write_7z(path, rows):
     h=new()
     if not h: raise RuntimeError('archive_write_new failed')
     try:
-        if fmt(h)!=0 or op(h,os.fsencode(path))!=0: raise RuntimeError('7z writer open failed')
+        if fmt(h)!=0 or op(h,filename)!=0: raise RuntimeError('7z writer open failed')
         for n,b in rows:
             e=entry_new()
             try:
