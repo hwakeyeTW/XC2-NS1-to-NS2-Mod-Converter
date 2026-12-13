@@ -68,6 +68,19 @@ Linux 將 `py -3` 換成 `python3`。輸出與報告的父目錄應存在；不�
 
 GUI：Windows 執行 `start_gui.cmd` 或 `py -3 gui.py`。Linux 執行 `python3 gui.py`。選擇來源、stock RomFS、main 和新輸出 ZIP，再按 Analyze 或 Convert。GUI 未在有視窗的環境測試。
 
+## 批次轉換（XC2-014）
+
+先建立獨立輸出目錄，明確列出各 ZIP、7z 或資料夾；依參數順序逐件轉換，不遞迴搜尋、不並行。每件沿用單件轉換的驗證、附件保留、no-replace 與 JSON 報告契約。
+
+```powershell
+py -3 xc2mod.py batch "D:\Mods\Mod A.zip" "D:\Mods\Mod B.7z" "D:\Mods\Mod C" --stock-romfs "D:\XC2\dump\base\romfs" --main "D:\XC2\dump\base\exefs\main" --output-dir "D:\Converted"
+```
+
+- `--output-dir` 必須是已存在且可發布 hard link 的合法目錄，位於所有本批來源資料夾及 stock RomFS／已識別的 dump 之外。不要在執行期間改動來源、參照、目的目錄或其別名。每件依確認的 `mod_root` 原名產生 `<mod_root>-NS2.zip` 及 `<mod_root>-NS2.json`；ZIP 內仍是原根，metadata 顯示名稱取同一根（等同單件 `--name <mod_root>`）。不截斷、不自動改名、不覆寫；同名／Windows 等價名稱或既有目的檔拒絕，即使首次取得根名的項目失敗也不轉讓該名稱。根名及碰撞提示不代表解壓時可混用。已明確列出的來源檔名即使尚不存在，也不能被前一件成品佔用。
+- 同一 ReferenceContext 共用一次 lazy ARH 索引（全 loose 為零次）。一般單件輸入、格式、donor、目的衝突或發布錯誤會記錄並續辦；`REFERENCE_CHANGED` 或共同 context 失效停止後續，保留已發布成品，不自動改換 context。共通初始化／不安全目的目錄錯誤不開始轉換。每件成功後不保留大型 payload 或完整成功報告在摘要。
+- 合法 batch 呼叫的 stdout 是單一 JSON summary：`total`、`completed`、`failed`、`not_run`、`rc`、`error`（共通原因或 null）、`duplicate_roots`（根名與 1-based 輸入序號）、`items`（原輸入順序）。各 item 有 `input`、`mod_root`、`output`、`report_path`（未知為 null）、`status`（COMPLETED／FAILED／NOT_RUN）、`rc`（0／2／null）、`reason`、`reason_code`、`publication_state`、`report_state`。目的路徑已知不代表已發布；狀態只描述本次執行。全部成功 RC0，任一失敗／未執行或共通錯誤 RC2。參數語法錯誤仍由 argparse 回報。
+- 若 ZIP 已發布而報告或清理失敗，該 item 仍為 FAILED／RC2，保留 ZIP，摘要的 `recovery` 與 `result` 提供復原資訊；不能把既有同名檔案視為本次發布，也不要刪除 ZIP 後盲目重試。沒有整批交易或回滾。Batch 不代表已完成遊戲內驗收，本次未提供 Batch GUI 或取消／並行功能。
+
 ## 結果狀態
 
 | 狀態 | 含義 |
