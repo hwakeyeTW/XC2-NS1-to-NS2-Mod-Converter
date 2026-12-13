@@ -92,6 +92,10 @@ class SummaryDestination:
             original.extend(dest._source_locations(source))
         self._original_keys=frozenset(dest._key(p) for p in original)
 
+    @property
+    def directory(self):
+        return self._dest.directory
+
     def write(self, filename, summary, *, safe_name, write_report):
         require(isinstance(filename,str) and filename and
                 '/' not in filename and '\\' not in filename and

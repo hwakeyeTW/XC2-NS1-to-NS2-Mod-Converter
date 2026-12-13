@@ -477,6 +477,7 @@ class TestGuiBatchIntegration(unittest.TestCase):
     def test_summary_export_exact_bytes_and_no_replace(self):
         inputs=[self.source('A.zip')]
         result,_=self.run_gui(inputs)
+        self.assertEqual(result.destination.directory,self.out.resolve())
         before=snapshot(self.root)
         path=Path(gui.export_summary(result,'批次 摘要.json'))
         self.assertEqual(path,self.out/'批次 摘要.json')

@@ -514,8 +514,9 @@ def launch():
     def start_export():
         if worker.busy or worker.closing or last_batch is None or last_batch.destination is None:
             return
-        name = simpledialog.askstring('匯出批次摘要', '原輸出目錄內的新 JSON 檔名：',
-                                       initialvalue='batch-summary.json', parent=root)
+        name = simpledialog.askstring(
+            '匯出批次摘要', f'原輸出目錄：\n{last_batch.destination.directory}\n請輸入新的 JSON 檔名：',
+            initialvalue='batch-summary.json', parent=root)
         if name is not None and not worker.busy and not worker.closing:
             start_worker('export', export_summary, last_batch, name)
 
@@ -570,8 +571,13 @@ def launch():
                 show(single_log, value)
             elif mode == 'batch':
                 show(batch_log, value)
-            notice.set(('摘要已發布，請保留且勿覆蓋：' if value['published'] else '操作失敗：')
-                       + value['reason'])
+            if mode == 'export' and value['published']:
+                prefix = '摘要已發布，請保留且勿覆蓋：'
+            elif mode == 'export' and value['reason_code'] == 'REPORT_CONFLICT':
+                prefix = '摘要檔名衝突，請改用新的檔名：'
+            else:
+                prefix = '操作失敗：'
+            notice.set(prefix + value['reason'])
         elif mode == 'single':
             show(single_log, value)
             notice.set('單件處理結束；請查看結果。')
