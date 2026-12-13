@@ -569,5 +569,313 @@ class TestGuiBatchIntegration(unittest.TestCase):
         self.assertEqual(snapshot(self.root),before)
 
 
+    def export_tree(self):
+        # Include directory entries and link targets, not just regular bytes.
+        result={}
+        for p in self.root.rglob('*'):
+            key=p.relative_to(self.root).as_posix()
+            if p.is_symlink():
+                result[key]=('link',os.readlink(p))
+            elif p.is_dir():
+                result[key]=('dir',)
+            else:
+                result[key]=('file',p.read_bytes())
+        return result
+
+    def export_via_ui(self,result,name,*,inputs=(),single='',stock='',main='',
+                      worker=None,dialog=None,read_selection=None,start=None):
+        worker=gui.Worker() if worker is None else worker
+        owner=threading.get_ident()
+        observed=[]
+        original_summary=json.dumps(result.summary,ensure_ascii=False)
+        destination=result.destination
+        notices=[]
+
+        def ask(directory):
+            self.assertEqual(threading.get_ident(),owner)
+            self.assertTrue(directory.samefile(self.out))
+            if dialog is not None: dialog()
+            return name
+
+        def read():
+            self.assertEqual(threading.get_ident(),owner)
+            observed.append('read')
+            return (inputs,single,stock,main) if read_selection is None else read_selection()
+
+        self.assertTrue(gui.start_summary_export(
+            worker,lambda:result,ask,read,worker.start if start is None else start,
+            notices.append))
+        self.assertEqual(observed,['read'])
+        self.assertEqual(notices,[])
+        worker.thread.join(20)
+        self.assertFalse(worker.thread.is_alive())
+        events=worker.poll()
+        self.assertFalse(worker.busy)
+        self.assertEqual(len(events),1)
+        self.assertEqual(events[0][1],'export')
+        self.assertEqual(json.dumps(result.summary,ensure_ascii=False),original_summary)
+        self.assertIs(result.destination,destination)
+        return events[0]
+
+    def assert_current_export_refused(self,result,name='summary.json',code='OUTPUT_CONFLICT',
+                                      **selection):
+        before=self.export_tree()
+        with mock.patch.object(x,'write_report',wraps=x.write_report) as report, \
+                mock.patch.object(x.tempfile,'TemporaryDirectory',wraps=tempfile.TemporaryDirectory) as stage, \
+                mock.patch.object(x.os,'link',wraps=os.link) as link:
+            event=self.export_via_ui(result,name,**selection)
+            report.assert_not_called()
+            stage.assert_not_called()
+            link.assert_not_called()
+        self.assertEqual(event[:2],('error','export'))
+        self.assertEqual(event[2]['reason_code'],code)
+        self.assertFalse(event[2]['published'])
+        self.assertEqual(self.export_tree(),before)
+        self.assertIn(code,gui.export_error_message(event[2]))
+        if code=='OUTPUT_CONFLICT':
+            self.assertNotIn('改用新的檔名',gui.export_error_message(event[2]))
+        return event[2]
+
+    def test_r2_current_dump_protected(self):
+        # The prior batch legitimately used a directory in a not-yet-selected dump.
+        dump=self.root/'new dump'
+        (dump/'romfs').mkdir(parents=True)
+        (dump/'exefs').mkdir()
+        main=nso(dump/'exefs'/'main')
+        self.out=dump/'results'
+        self.out.mkdir()
+        result,_=self.run_gui([self.source('A.zip')])
+        self.counts(result,1,0,0)
+        self.assert_current_export_refused(result,stock=str(dump/'romfs'),main=str(main))
+
+    def test_r2_current_stock_protected_with_standalone_main(self):
+        stock=self.root/'new stock'
+        self.out=stock/'results'
+        self.out.mkdir(parents=True)
+        main=nso(self.root/'loose main')
+        result,_=self.run_gui([self.source('A.zip')])
+        self.counts(result,1,0,0)
+        self.assert_current_export_refused(result,stock=str(stock),main=str(main))
+
+    def test_r2_current_batch_folder_protected(self):
+        folder=self.source('new folder',kind='folder')
+        self.out=folder/'results'
+        self.out.mkdir()
+        result,_=self.run_gui([self.source('A.zip')])
+        self.counts(result,1,0,0)
+        self.assert_current_export_refused(result,inputs=(str(folder),))
+
+    def test_r2_current_single_folder_protected(self):
+        folder=self.source('new single folder',kind='folder')
+        self.out=folder/'results'
+        self.out.mkdir()
+        result,_=self.run_gui([self.source('A.zip')])
+        self.counts(result,1,0,0)
+        self.assert_current_export_refused(result,single=str(folder))
+
+    def test_r2_current_and_original_future_names_protected(self):
+        original=self.out/'Original.json'
+        result,_=self.run_gui([self.source('A.zip'),original])
+        self.counts(result,1,1,0)
+        for name,selection in (
+            ('future.JSON',dict(inputs=(str(self.out/'Future.json'),))),
+            ('single.JSON',dict(single=str(self.out/'Single.json'))),
+            ('main.JSON',dict(main=str(self.out/'Main.json'))),
+            ('Exact.json',dict(inputs=(str(self.out/'Exact.json'),))),
+            ('original.JSON',dict()),  # clearing all current selections cannot remove original guard
+        ):
+            with self.subTest(name=name):
+                self.assert_current_export_refused(result,name,code='REPORT_CONFLICT',**selection)
+
+    def test_r2_current_dump_lexical_and_resolved_aliases(self):
+        dump=self.root/'new alias dump'
+        (dump/'exefs').mkdir(parents=True)
+        (dump/'romfs').mkdir()
+        inside=nso(dump/'exefs'/'main')
+        loose=nso(self.root/'loose main')
+        self.out=dump/'results'
+        self.out.mkdir()
+        result,_=self.run_gui([self.source('A.zip')])
+        self.counts(result,1,0,0)
+        real=Path.resolve
+        for anchor,target in ((inside,loose),(loose,inside)):
+            hits=[]
+            def redirected(path,*args,**kw):
+                if path==anchor:
+                    hits.append(path)
+                    return target
+                return real(path,*args,**kw)
+            with self.subTest(anchor=anchor), mock.patch.object(Path,'resolve',redirected):
+                self.assert_current_export_refused(result,main=str(anchor))
+                self.assertTrue(hits,'must resolve the actual current main selection')
+
+    def test_r2_disjoint_current_and_empty_selection_export_original(self):
+        result,_=self.run_gui([self.source('A.zip')])
+        self.counts(result,1,0,0)
+        stock=self.root/'new stock'
+        stock.mkdir()
+        main=nso(self.root/'loose main')
+        q=gui.SourceQueue()
+        q.add([self.source('B.zip'),self.source('C folder',kind='folder')])
+        selected=dict(single=str(self.source('D.zip')),stock=str(stock),main=str(main),
+                      batch_output=str(self.cli_out),single_output=str(self.cli_out/'Other.zip'))
+        # The UI admission only reads data selections, not the new output fields.
+        def read():
+            return (q.paths,selected['single'],selected['stock'],selected['main'])
+        before=self.export_tree()
+        for name in ('Changed.json','Cleared.json'):
+            if name=='Cleared.json':
+                q.clear()
+                selected.update(single='  ',stock='',main='')
+            event=self.export_via_ui(result,name,read_selection=read)
+            self.assertEqual(event[:2],('done','export'))
+            p=Path(event[2])
+            self.assertTrue(p.samefile(self.out/name))
+            expected=(json.dumps(result.summary,indent=2,ensure_ascii=False)+'\n').replace('\n',os.linesep).encode('utf8')
+            self.assertEqual(p.read_bytes(),expected)
+            self.assertEqual(json.loads(p.read_bytes()),result.summary)
+            before[p.relative_to(self.root).as_posix()]=('file',expected)
+            self.assertEqual(self.export_tree(),before)
+        self.assertEqual(list(self.cli_out.iterdir()),[])
+
+    def test_r2_snapshot_after_dialog_and_worker_uses_frozen_selection(self):
+        result,_=self.run_gui([self.source('A.zip')])
+        self.counts(result,1,0,0)
+        q=gui.SourceQueue()
+        q.add([str(self.out.parent)])  # unsafe before the modal dialog returns
+        disjoint=[self.source('B.zip'),self.source('C.zip')]
+        fields=['', '', '']
+        main=nso(self.root/'loose main')
+        stock=self.root/'stock'
+        stock.mkdir()
+        selection=[]
+
+        def dialog():
+            q.clear()
+            q.add(disjoint)
+            fields[:]=[str(self.source('D.zip')),str(stock),str(main)]
+
+        def read():
+            return (q.paths,*fields)
+
+        worker=gui.Worker()
+        entered,release=threading.Event(),threading.Event()
+        real=x.write_report
+        def paused(*args,**kw):
+            entered.set()
+            if not release.wait(10):
+                raise RuntimeError('test timed out')
+            return real(*args,**kw)
+
+        def start(mode,action,*args):
+            captured=args[-1]
+            selection.append(captured)
+            self.assertEqual(captured.inputs,tuple(map(str,disjoint)))
+            self.assertEqual((captured.single_source,captured.stock,captured.main),tuple(fields))
+            with self.assertRaises(AttributeError):
+                captured.stock='changed'
+            self.assertTrue(worker.start(mode,action,*args))
+            try:
+                self.assertTrue(entered.wait(10))
+                # Mutate UI-only values after admission, before pre-link recheck.
+                q.clear()
+                q.add([self.out])
+                fields[:]=[str(self.out),str(self.out),str(self.out)]
+                self.assertTrue(worker.busy)
+                self.assertFalse(worker.start('export',action,*args))
+            finally:
+                release.set()
+            return True
+
+        with mock.patch.object(x,'write_report',side_effect=paused):
+            event=self.export_via_ui(result,'frozen.json',worker=worker,
+                                     dialog=dialog,read_selection=read,start=start)
+        self.assertEqual(event[:2],('done','export'))
+        self.assertEqual(selection[0].inputs,tuple(map(str,disjoint)))
+        self.assertEqual(json.loads((self.out/'frozen.json').read_bytes()),result.summary)
+
+    def test_r2_pre_link_rechecks_current_alias_and_cleans_stage(self):
+        result,_=self.run_gui([self.source('A.zip')])
+        self.counts(result,1,0,0)
+        alias=self.source('new folder',kind='folder')
+        before=self.export_tree()
+        target=self.out.resolve(strict=True)
+        real_resolve,real_write=Path.resolve,Path.write_text
+        hits=[]
+        staged=[]
+        changed=threading.Event()
+
+        def redirected(path,*args,**kw):
+            if path==alias:
+                hits.append(changed.is_set())
+                if changed.is_set():
+                    return target
+            return real_resolve(path,*args,**kw)
+
+        def late(path,*args,**kw):
+            count=real_write(path,*args,**kw)
+            if path.name=='artifact':
+                staged.append(path)
+                self.assertTrue(path.is_file())
+                changed.set()
+            return count
+
+        with mock.patch.object(Path,'resolve',redirected), \
+                mock.patch.object(Path,'write_text',late), \
+                mock.patch.object(x.os,'link',wraps=os.link) as link, \
+                mock.patch.object(x,'write_report',wraps=x.write_report) as report:
+            event=self.export_via_ui(result,'late.json',inputs=(str(alias),))
+            report.assert_called_once()
+            link.assert_not_called()
+        self.assertEqual(hits,[False,True])
+        self.assertEqual(len(staged),1)
+        self.assertFalse(staged[0].parent.exists())
+        self.assertEqual(event[:2],('error','export'))
+        self.assertEqual(event[2]['reason_code'],'REPORT_PUBLICATION_FAILED')
+        self.assertIn('目前選定的來源或目標資料範圍',event[2]['reason'])
+        self.assertFalse(event[2]['published'])
+        self.assertEqual(self.export_tree(),before)
+
+    def test_r2_current_resolution_failure_closed(self):
+        result,_=self.run_gui([self.source('A.zip')])
+        alias=self.source('new folder',kind='folder')
+        real=Path.resolve
+        hits=[]
+        def inaccessible(path,*args,**kw):
+            if path==alias:
+                hits.append(path)
+                raise PermissionError('synthetic inaccessible selection')
+            return real(path,*args,**kw)
+        with mock.patch.object(Path,'resolve',inaccessible):
+            error=self.assert_current_export_refused(result,inputs=(str(alias),))
+        self.assertTrue(hits)
+        self.assertIn('無法確認目前選定資料',error['reason'])
+
+    def test_r2_dialog_revalidates_result_and_worker_before_capture(self):
+        result,_=self.run_gui([self.source('A.zip')])
+        for case in ('changed','cleared','closing','busy','cancel'):
+            with self.subTest(case=case):
+                worker=gui.Worker()
+                current=[result]
+                read=mock.Mock()
+                start=mock.Mock()
+                def dialog(directory):
+                    self.assertTrue(directory.samefile(self.out))
+                    if case=='changed':
+                        current[0]=gui.BatchResult(dict(result.summary),result.destination)
+                    elif case=='cleared':
+                        current[0]=None
+                    elif case=='closing':
+                        worker.closing=True
+                    elif case=='busy':
+                        worker.thread=object()
+                    return None if case=='cancel' else 'summary.json'
+                self.assertFalse(gui.start_summary_export(
+                    worker,lambda:current[0],dialog,read,start,self.fail))
+                read.assert_not_called()
+                start.assert_not_called()
+        self.assertFalse((self.out/'summary.json').exists())
+
+
 if __name__=='__main__':
     unittest.main()

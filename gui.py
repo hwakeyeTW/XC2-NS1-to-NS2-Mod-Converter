@@ -67,6 +67,29 @@ class SingleRequest:
 
 
 @dataclass(frozen=True)
+class ExportSelection:
+    """Current GUI selections, captured on the caller thread after the dialog."""
+    inputs: tuple
+    single_source: str | None
+    stock: str | None
+    main: str | None
+
+    @classmethod
+    def capture(cls, inputs, single_source, stock, main):
+        def absolute(value):
+            if not value:
+                return None
+            path = Path(value).absolute()
+            if not path.is_absolute():
+                raise ValueError('無法取得選定資料的絕對路徑。')
+            return str(path)
+
+        # Queue entries are explicit paths, not editable text fields.
+        paths = tuple(absolute(p) for p in inputs if p)
+        return cls(paths, *(absolute(p.strip()) for p in (single_source, stock, main)))
+
+
+@dataclass(frozen=True)
 class BatchResult:
     summary: dict
     destination: object
@@ -93,12 +116,47 @@ def run_single_request(request, *, emit, cancel):
         return {'status': 'FAILED', 'reason': str(error)}
 
 
-def export_summary(result, filename, *, emit=None, cancel=None):
+def export_summary(result, filename, selection=None, *, emit=None, cancel=None):
     if result.destination is None:
         raise ValueError('原批次未取得合法輸出目錄，無法匯出摘要。')
+    current = {}
+    if selection is not None:
+        current = dict(current_inputs=selection.inputs + (
+                           (selection.single_source,) if selection.single_source else ()),
+                       current_stock=selection.stock, current_main=selection.main)
     return str(result.destination.write(
         filename, result.summary, safe_name=xc2mod.safe_name,
-        write_report=xc2mod.write_report))
+        write_report=xc2mod.write_report, **current))
+
+
+def start_summary_export(worker, get_result, ask_name, read_selection, start_worker, notify):
+    """Shared headless admission path; dialog and selection reads stay in Tk's caller."""
+    result = get_result()
+    if worker.busy or worker.closing or result is None or result.destination is None:
+        return False
+    name = ask_name(result.destination.directory)
+    # The modal dialog can dispatch other callbacks. Never export a different
+    # batch than the one whose original directory was shown in the dialog.
+    if (name is None or worker.busy or worker.closing or get_result() is not result):
+        return False
+    try:
+        selection = ExportSelection.capture(*read_selection())
+    except (OSError, ValueError, RuntimeError) as error:
+        notify('無法匯出摘要：無法確認選定資料的路徑。' + str(error))
+        return False
+    return start_worker('export', export_summary, result, name, selection)
+
+
+def export_error_message(value):
+    if value['published']:
+        prefix = '摘要已發布，請保留且勿覆蓋：'
+    elif value['reason_code'] == 'REPORT_CONFLICT':
+        prefix = '摘要檔名衝突，請改用新的檔名：'
+    elif value['reason_code'] == 'OUTPUT_CONFLICT':
+        prefix = '摘要匯出遭路徑保護拒絕，請確認選定資料與原輸出目錄：'
+    else:
+        prefix = '摘要匯出失敗（' + value['reason_code'] + '）：'
+    return prefix + value['reason']
 
 
 class Worker:
@@ -512,13 +570,14 @@ def launch():
         refresh_controls()
 
     def start_export():
-        if worker.busy or worker.closing or last_batch is None or last_batch.destination is None:
-            return
-        name = simpledialog.askstring(
-            '匯出批次摘要', f'原輸出目錄：\n{last_batch.destination.directory}\n請輸入新的 JSON 檔名：',
-            initialvalue='batch-summary.json', parent=root)
-        if name is not None and not worker.busy and not worker.closing:
-            start_worker('export', export_summary, last_batch, name)
+        start_summary_export(
+            worker, lambda: last_batch,
+            lambda directory: simpledialog.askstring(
+                '匯出批次摘要', f'原輸出目錄：\n{directory}\n請輸入新的 JSON 檔名：',
+                initialvalue='batch-summary.json', parent=root),
+            lambda: (sources.paths, single_values['source'].get(),
+                     refs['stock'].get(), refs['main'].get()),
+            start_worker, notice.set)
 
     button(controls, '開始批次', start_batch).pack(side='left', padx=3)
     cancel_button = ttk.Button(controls, text='安全取消', command=cancel_batch)
@@ -571,13 +630,8 @@ def launch():
                 show(single_log, value)
             elif mode == 'batch':
                 show(batch_log, value)
-            if mode == 'export' and value['published']:
-                prefix = '摘要已發布，請保留且勿覆蓋：'
-            elif mode == 'export' and value['reason_code'] == 'REPORT_CONFLICT':
-                prefix = '摘要檔名衝突，請改用新的檔名：'
-            else:
-                prefix = '操作失敗：'
-            notice.set(prefix + value['reason'])
+            notice.set(export_error_message(value) if mode == 'export' else
+                       '操作失敗：' + value['reason'])
         elif mode == 'single':
             show(single_log, value)
             notice.set('單件處理結束；請查看結果。')

@@ -79,6 +79,64 @@ class _Destinations:
                 'Windows-equivalent destination already exists',code)
 
 
+def _summary_resolve(path):
+    """Resolve aliases strictly, allowing only a genuinely absent suffix.
+
+    A future input name still needs protection. Do not suppress permission
+    errors, loops, broken aliases or an ambiguous existing ancestor.
+    """
+    tail=[]
+    candidate=path
+    while True:
+        try:
+            resolved=candidate.resolve(strict=True)
+        except FileNotFoundError:
+            try:
+                candidate.lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                raise  # an existing entry with an unresolvable target
+            if candidate==candidate.parent or candidate.name in ('','..'):
+                raise
+            # Missing names with trailing dots/spaces are ambiguous on Windows.
+            if candidate.name.endswith(('.', ' ')):
+                raise ValueError('ambiguous missing path component')
+            tail.append(candidate.name)
+            candidate=candidate.parent
+        else:
+            return resolved.joinpath(*reversed(tail))
+
+
+def _current_summary_locations(inputs, stock, main):
+    """GUI-only lexical/resolved roots and exact protected filenames."""
+    roots=[]
+    names=[]
+    def locations(value):
+        path=Path(value).absolute()
+        return (path,_summary_resolve(path))
+
+    try:
+        for source in inputs:
+            if source:
+                both=locations(source)
+                roots.extend(both)
+                names.extend(both)
+        if stock:
+            roots.extend(locations(stock))
+        if main:
+            both=locations(main)
+            names.extend(both)
+            for path in both:
+                if path.parent.name.lower()=='exefs':
+                    dump=path.parent.parent
+                    roots.extend((dump,_summary_resolve(dump)))
+    except (OSError,ValueError,RuntimeError) as error:
+        raise Failure('無法確認目前選定資料與原輸出目錄的安全關係：'+str(error),
+                      'OUTPUT_CONFLICT') from error
+    return roots,names
+
+
 class SummaryDestination:
     """GUI-only export capability bound to the batch's original destination.
 
@@ -96,7 +154,8 @@ class SummaryDestination:
     def directory(self):
         return self._dest.directory
 
-    def write(self, filename, summary, *, safe_name, write_report):
+    def write(self, filename, summary, *, safe_name, write_report,
+              current_inputs=(), current_stock=None, current_main=None):
         require(isinstance(filename,str) and filename and
                 '/' not in filename and '\\' not in filename and
                 safe_name(filename)==filename and Path(filename).suffix.lower()=='.json',
@@ -104,12 +163,26 @@ class SummaryDestination:
                 'REPORT_CONFLICT')
         dest=self._dest
         path=dest.directory/filename
+        # The selection itself is immutable; retain every location seen by
+        # either check, rather than letting a later alias resolution replace it.
+        current_inputs=tuple(current_inputs)
+        current_roots=set()
+        current_keys=set()
 
         def verify():
             require(dest._key(path) not in self._original_keys,
                     'summary conflicts with an original batch input or target NSO',
                     'REPORT_CONFLICT')
             dest.target(path,'REPORT_CONFLICT')
+            roots,names=_current_summary_locations(current_inputs,current_stock,current_main)
+            current_roots.update(roots)
+            current_keys.update(dest._key(p) for p in names)
+            require(not any(dest._inside(dest.directory,p) for p in current_roots),
+                    '原輸出目錄位於目前選定的來源或目標資料範圍內',
+                    'OUTPUT_CONFLICT')
+            require(dest._key(path) not in current_keys,
+                    '摘要檔名與目前選定的來源或 main 路徑衝突',
+                    'REPORT_CONFLICT')
 
         verify()
         write_report(path,json.dumps(summary,indent=2,ensure_ascii=False),
